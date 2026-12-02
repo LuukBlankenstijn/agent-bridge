@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -9,47 +9,79 @@ import {
   ListPromptsRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ensureSetup, VERSION, type Config } from "./config.js";
-import { AGENT_HEADER, readEvents } from "./events.js";
+import { ensureSetup, folderName, VERSION, type Config } from "./config.js";
+import { CLIENT_HEADER, readEvents, type Claim, type PushEvent } from "./events.js";
 import { connectionRefused, ensureDaemon } from "./launch.js";
 
-function headers(config: Config, agent: string): Record<string, string> {
-  return { authorization: `Bearer ${config.adminToken}`, [AGENT_HEADER]: agent };
+const SESSION_TIMEOUT_MS = 15_000;
+const RECONNECT_ATTEMPTS = 30;
+
+function retryable(error: unknown): boolean {
+  return connectionRefused(error) || (error instanceof StreamableHTTPError && error.code === 409);
 }
 
-async function connect(config: Config, agent: string): Promise<Client> {
-  const client = new Client({ name: "agent-bridge-stdio", version: VERSION });
-  await client.connect(
+async function connect(config: Config, client: string): Promise<Client> {
+  const mcp = new Client({ name: "agent-bridge-stdio", version: VERSION });
+  await mcp.connect(
     new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${config.mcpPort}/mcp`), {
-      requestInit: { headers: headers(config, agent) },
+      requestInit: { headers: { authorization: `Bearer ${config.adminToken}`, [CLIENT_HEADER]: client } },
     }),
   );
-  return client;
+  return mcp;
 }
 
-async function connectOrStartDaemon(config: Config, agent: string, dir: string): Promise<Client> {
-  await ensureDaemon(config, dir);
-  return connect(config, agent);
-}
-
-export async function runStdioShim(agent: string, dir: string): Promise<void> {
+export async function runStdioShim(name: string | undefined, dir: string): Promise<void> {
+  process.stdin.on("end", () => process.exit(0));
   const config = await ensureSetup(dir);
-  let client = await connectOrStartDaemon(config, agent, dir);
-  let reconnecting: Promise<Client> | undefined;
-  const reconnect = () => {
-    reconnecting ??= connectOrStartDaemon(config, agent, dir).finally(() => {
-      reconnecting = undefined;
-    });
-    return reconnecting;
-  };
+  const client = String(process.ppid);
+  const claim: Claim = { folder: folderName(), ...(name === undefined ? {} : { name }) };
+  let session = Promise.withResolvers<void>();
+  let deliver: ((event: PushEvent) => Promise<void>) | undefined;
+  const early: PushEvent[] = [];
 
-  const forward = async <T>(request: (client: Client) => Promise<T>): Promise<T> => {
+  await ensureDaemon(config, dir);
+  void (async () => {
+    while (true) {
+      try {
+        for await (const event of readEvents(config, client, claim)) {
+          if (event.meta.kind === "identity" || event.meta.kind === "hello") claim.resume = event.meta.id;
+          if (event.meta.kind === "hello") session.resolve();
+          else if (deliver === undefined) early.push(event);
+          else await deliver(event);
+        }
+      } catch (error) {
+        if (connectionRefused(error)) await ensureDaemon(config, dir).catch(() => {});
+      }
+      session = Promise.withResolvers<void>();
+      await sleep(1000);
+    }
+  })();
+  const opened = await Promise.race([session.promise.then(() => true), sleep(SESSION_TIMEOUT_MS, false)]);
+  if (!opened) throw new Error("the agent-bridge daemon did not open a session for this agent");
+
+  let mcp = await connect(config, client);
+  let reconnecting: Promise<Client> | undefined;
+  const reconnect = async (): Promise<Client> => {
+    for (let attempt = 1; ; attempt++) {
+      await session.promise;
+      try {
+        return await connect(config, client);
+      } catch (error) {
+        if (!retryable(error) || attempt === RECONNECT_ATTEMPTS) throw error;
+        await sleep(500);
+      }
+    }
+  };
+  const forward = async <T>(request: (mcp: Client) => Promise<T>): Promise<T> => {
     try {
-      return await request(client);
+      return await request(mcp);
     } catch (error) {
-      if (!connectionRefused(error)) throw error;
-      client = await reconnect();
-      return request(client);
+      if (!retryable(error)) throw error;
+      reconnecting ??= reconnect().finally(() => {
+        reconnecting = undefined;
+      });
+      mcp = await reconnecting;
+      return request(mcp);
     }
   };
 
@@ -57,7 +89,7 @@ export async function runStdioShim(agent: string, dir: string): Promise<void> {
     { name: "agent-bridge", version: VERSION },
     {
       capabilities: { tools: {}, prompts: {}, experimental: { "claude/channel": {} } },
-      instructions: client.getInstructions(),
+      instructions: mcp.getInstructions(),
     },
   );
   server.setRequestHandler(ListToolsRequestSchema, (request) => forward((c) => c.listTools(request.params)));
@@ -68,16 +100,6 @@ export async function runStdioShim(agent: string, dir: string): Promise<void> {
   server.setRequestHandler(GetPromptRequestSchema, (request) => forward((c) => c.getPrompt(request.params)));
   await server.connect(new StdioServerTransport());
 
-  void (async () => {
-    while (true) {
-      try {
-        for await (const event of readEvents(config, agent)) {
-          await server.notification({ method: "notifications/claude/channel", params: event });
-        }
-      } catch (error) {
-        if (connectionRefused(error)) client = await reconnect().catch(() => client);
-      }
-      await sleep(1000);
-    }
-  })();
+  deliver = (event) => server.notification({ method: "notifications/claude/channel", params: event });
+  for (const event of early.splice(0)) await deliver(event);
 }

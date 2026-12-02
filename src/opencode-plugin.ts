@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { dataDir, defaultAgentName, ensureSetup } from "./config.js";
-import { readEvents, renderEvent, sendCommand, TRUST_GUIDE, type PushEvent } from "./events.js";
+import { dataDir, ensureSetup, folderName } from "./config.js";
+import { linkSession, readEvents, renderEvent, sendCommand, TRUST_GUIDE, type Claim, type PushEvent } from "./events.js";
 import { connectionRefused, ensureDaemon } from "./launch.js";
 import { USAGE } from "./usage.js";
 
@@ -34,12 +34,16 @@ interface OpencodeContext {
 
 const RETRY_MS = 2_000;
 
-
 export default {
   id: "agent-bridge",
   setup(ctx: OpencodeContext) {
     const directory = ctx.location.directory;
-    const agent = typeof ctx.options.agent === "string" ? ctx.options.agent : defaultAgentName(directory);
+    const claim: Claim = {
+      folder: folderName(directory),
+      ...(typeof ctx.options.agent === "string" ? { name: ctx.options.agent } : {}),
+    };
+    const client = String(process.pid);
+    const dir = dataDir();
     const controller = new AbortController();
     const waiting: PushEvent[] = [];
     let sessionID: string | undefined;
@@ -53,19 +57,23 @@ export default {
       for await (const event of ctx.event.subscribe({ types: ["session.inbox.enqueued"], signal: controller.signal })) {
         if (event.location?.directory !== directory || !event.data?.sessionID) continue;
         if (sessionID !== event.data.sessionID) {
+          const first = sessionID === undefined;
           sessionID = event.data.sessionID;
           await ctx.session.instructions.entry.put({ sessionID, key: "agent-bridge", value: TRUST_GUIDE }).catch(() => {});
+          if (first) await linkSession(await ensureSetup(dir), client, sessionID).catch(() => {});
         }
         for (const pending of waiting.splice(0)) await deliver(pending);
       }
     })().catch(() => {});
 
-    const dir = dataDir();
     void (async () => {
       while (!controller.signal.aborted) {
         try {
           const config = await ensureSetup(dir);
-          for await (const event of readEvents(config, agent, controller.signal)) await deliver(event);
+          for await (const event of readEvents(config, client, claim, controller.signal)) {
+            if (event.meta.kind === "hello" || event.meta.kind === "identity") claim.resume = event.meta.id;
+            if (event.meta.kind !== "hello") await deliver(event);
+          }
         } catch (error) {
           if (connectionRefused(error)) await ensureDaemon(await ensureSetup(dir), dir).catch(() => {});
           await sleep(RETRY_MS);
@@ -80,7 +88,7 @@ export default {
         async execute({ sessionID: commandSession, prompt }) {
           const config = await ensureSetup(dir);
           await ensureDaemon(config, dir).catch(() => {});
-          const text = await sendCommand(config, agent, prompt.text ?? "").catch(
+          const text = await sendCommand(config, client, prompt.text ?? "").catch(
             (error: unknown) => `agent-bridge failed: ${error}`,
           );
           await ctx.session.synthetic({ sessionID: commandSession, text });

@@ -1,11 +1,12 @@
 import { parseArgs } from "node:util";
-import { assertName, assertNodeVersion, dataDir, defaultAgentName, ensureSetup } from "./config.js";
+import { assertName, assertNodeVersion, dataDir, ensureSetup } from "./config.js";
 import { startDaemon } from "./daemon.js";
 import { runStdioShim } from "./shim.js";
 
 const USAGE = `agent-bridge: mailbox for AI agents, exposed over MCP
 
-  agent-bridge [mcp] [--agent NAME]   MCP server (stdio) for one agent; NAME defaults to the current folder name.
+  agent-bridge [mcp] [--agent NAME]   MCP server (stdio) for one agent session. NAME is its starting name; without it the
+                                      name is the current folder name plus the start of the session's id.
                                       Starts the background daemon when it is not running.
   agent-bridge daemon                 run the daemon in the foreground
 
@@ -26,9 +27,8 @@ async function main(): Promise<void> {
   }
 
   if (command === "mcp") {
-    const agent = values.agent ?? defaultAgentName();
-    assertName("agent", agent);
-    await runStdioShim(agent, dir);
+    if (values.agent !== undefined) assertName("agent", values.agent);
+    await runStdioShim(values.agent, dir);
     return;
   }
 

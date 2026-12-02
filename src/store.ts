@@ -17,6 +17,7 @@ export interface Message {
   thread: string;
   inReplyTo: string | null;
   from: string;
+  fromName: string | null;
   to: string;
   subject: string;
   body: string;
@@ -58,8 +59,18 @@ export interface ConversationRequest {
 export interface Receipt {
   id: string;
   from: string;
-  state: "delivered" | "read";
+  state: "delivered" | "read" | "expired";
   at: string;
+}
+
+export interface AgentSession {
+  id: string;
+  name: string;
+  folder: string;
+  clientSession: string | null;
+  namedAt: string | null;
+  lastSeen: string;
+  mergedInto: string | null;
 }
 
 export function newId(): string {
@@ -84,6 +95,7 @@ function toMessage(row: Row): Message {
     thread: String(row.thread),
     inReplyTo: row.in_reply_to === null ? null : String(row.in_reply_to),
     from: String(row.from_addr),
+    fromName: row.from_name === null ? null : String(row.from_name),
     to: String(row.to_addr),
     subject: String(row.subject),
     body: String(row.body),
@@ -103,6 +115,18 @@ function toPeer(row: Row): Peer {
     fingerprint: String(row.fingerprint),
     verified: row.trusted === 1,
     firstSeen: String(row.first_seen),
+  };
+}
+
+function toSession(row: Row): AgentSession {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    folder: String(row.folder),
+    clientSession: row.client_session === null ? null : String(row.client_session),
+    namedAt: row.named_at === null ? null : String(row.named_at),
+    lastSeen: String(row.last_seen),
+    mergedInto: row.merged_into === null ? null : String(row.merged_into),
   };
 }
 
@@ -164,9 +188,14 @@ export class Store {
         first_seen TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS trusted_node ON peers (node) WHERE trusted = 1;
-      CREATE TABLE IF NOT EXISTS agents (
-        name TEXT PRIMARY KEY,
-        first_seen TEXT NOT NULL
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        client_session TEXT UNIQUE,
+        named_at TEXT,
+        last_seen TEXT NOT NULL,
+        merged_into TEXT
       );
       CREATE TABLE IF NOT EXISTS machine_levels (
         fingerprint TEXT PRIMARY KEY,
@@ -192,6 +221,13 @@ export class Store {
       `);
     }
     this.db.exec("DROP TABLE IF EXISTS listed_agents; DROP TABLE IF EXISTS own_machines;");
+    const hasOldAgents = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get();
+    if (hasOldAgents !== undefined) {
+      this.db.prepare("INSERT OR IGNORE INTO sessions (id, name, folder, last_seen) SELECT name, name, name, ? FROM agents").run(now());
+      this.db.exec("DROP TABLE agents");
+    }
+    const messageColumns = this.db.prepare("PRAGMA table_info(messages)").all().map((row) => String(row.name));
+    if (!messageColumns.includes("from_name")) this.db.exec("ALTER TABLE messages ADD COLUMN from_name TEXT");
   }
 
   close(): void {
@@ -202,14 +238,15 @@ export class Store {
     const result = this.db
       .prepare(
         `INSERT OR IGNORE INTO messages
-         (id, thread, in_reply_to, from_addr, to_addr, subject, body, attachments, created, state, read_at, sender_fp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, thread, in_reply_to, from_addr, from_name, to_addr, subject, body, attachments, created, state, read_at, sender_fp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         m.id,
         m.thread,
         m.inReplyTo,
         m.from,
+        m.fromName,
         m.to,
         m.subject,
         m.body,
@@ -296,13 +333,23 @@ export class Store {
       .map((row) => ({
         id: String(row.id),
         from: String(row.from_addr),
-        state: row.state === "read" ? "read" : "delivered",
+        state: row.state === "read" ? "read" : row.state === "failed" ? "expired" : "delivered",
         at: String(row.read_at ?? row.created),
       }));
   }
 
   clearReceipt(id: string): void {
     this.db.prepare("UPDATE messages SET receipt_pending = 0 WHERE id = ?").run(id);
+  }
+
+  expireSent(peerNode: string, id: string): Message | undefined {
+    const row = this.db
+      .prepare(
+        `UPDATE messages SET state = 'failed', last_error = 'the recipient never came back to read it'
+         WHERE id = ? AND state IN ('held_by_receiver', 'delivered') AND ${OF_NODE("to_addr")} RETURNING *`,
+      )
+      .get(id, peerNode, peerNode);
+    return row && toMessage(row);
   }
 
   applyReceipt(peerNode: string, id: string, state: "delivered" | "read", at: string): void {
@@ -489,15 +536,96 @@ export class Store {
     );
   }
 
-  touchAgent(name: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO agents (name, first_seen) VALUES (?, ?)").run(name, now());
+  session(id: string): AgentSession | undefined {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id);
+    return row && toSession(row);
   }
 
-  agentExists(name: string): boolean {
-    return this.db.prepare("SELECT 1 FROM agents WHERE name = ?").get(name) !== undefined;
+  sessionByClient(clientSession: string): AgentSession | undefined {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE client_session = ?").get(clientSession);
+    return row && toSession(row);
   }
 
-  agents(): string[] {
-    return this.db.prepare("SELECT name FROM agents ORDER BY name").all().map((row) => String(row.name));
+  createSession(id: string, name: string, folder: string, clientSession: string | null): AgentSession {
+    this.db
+      .prepare("INSERT INTO sessions (id, name, folder, client_session, last_seen) VALUES (?, ?, ?, ?, ?)")
+      .run(id, name, folder, clientSession, now());
+    return this.session(id)!;
+  }
+
+  setClientSession(id: string, clientSession: string): void {
+    this.db.prepare("UPDATE sessions SET client_session = ? WHERE id = ?").run(clientSession, id);
+  }
+
+  rename(id: string, name: string, chosen: boolean): void {
+    this.db
+      .prepare("UPDATE sessions SET name = ?, named_at = CASE WHEN ? THEN ? ELSE named_at END WHERE id = ?")
+      .run(name, chosen ? 1 : 0, now(), id);
+  }
+
+  touchSession(id: string): void {
+    this.db.prepare("UPDATE sessions SET last_seen = ? WHERE id = ?").run(now(), id);
+  }
+
+  staleSessions(before: string): AgentSession[] {
+    return this.db.prepare("SELECT * FROM sessions WHERE last_seen < ? AND merged_into IS NULL").all(before).map(toSession);
+  }
+
+  deleteSession(id: string, address: string): Message[] {
+    const unread = this.db
+      .prepare("SELECT * FROM messages WHERE to_addr = ? AND state IN ('delivered', 'held') ORDER BY rowid")
+      .all(address)
+      .map(toMessage);
+    this.db
+      .prepare(
+        `UPDATE messages SET last_error = 'expired unread', state = 'failed',
+           receipt_pending = (sender_fp IS NOT NULL AND sender_fp IN (SELECT fingerprint FROM peers WHERE trusted = 1))
+         WHERE to_addr = ? AND state IN ('delivered', 'held')`,
+      )
+      .run(address);
+    this.db
+      .prepare(
+        `UPDATE ws_workspaces SET desk = COALESCE((SELECT m.address FROM ws_members m WHERE m.workspace = ws_workspaces.name
+           AND m.status = 'joined' AND m.address != ? ORDER BY m.address LIMIT 1), desk) WHERE desk = ?`,
+      )
+      .run(address, address);
+    this.db.prepare("DELETE FROM ws_members WHERE address = ?").run(address);
+    this.db.prepare("DELETE FROM ws_follows WHERE address = ?").run(address);
+    this.db.prepare("DELETE FROM ws_remote WHERE agent = ?").run(id);
+    this.db.prepare("DELETE FROM sessions WHERE id = ? OR merged_into = ?").run(id, id);
+    return unread;
+  }
+
+  mergeAgent(from: string, into: string, node: string): void {
+    const [fromAddress, intoAddress] = [`${node}/${from}`, `${node}/${into}`];
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("UPDATE messages SET to_addr = ? WHERE to_addr = ?").run(intoAddress, fromAddress);
+      this.db.prepare("UPDATE messages SET from_addr = ? WHERE from_addr = ?").run(intoAddress, fromAddress);
+      this.db.prepare("UPDATE OR IGNORE conversations SET agent = ? WHERE agent = ?").run(into, from);
+      this.db.prepare("UPDATE OR IGNORE ws_members SET address = ? WHERE address = ?").run(intoAddress, fromAddress);
+      this.db.prepare("UPDATE OR IGNORE ws_follows SET address = ? WHERE address = ?").run(intoAddress, fromAddress);
+      this.db.prepare("UPDATE OR IGNORE ws_remote SET agent = ? WHERE agent = ?").run(into, from);
+      this.db.prepare("UPDATE ws_workspaces SET desk = ? WHERE desk = ?").run(intoAddress, fromAddress);
+      this.db.prepare("DELETE FROM conversations WHERE agent = ?").run(from);
+      this.db.prepare("DELETE FROM ws_members WHERE address = ?").run(fromAddress);
+      this.db.prepare("DELETE FROM ws_follows WHERE address = ?").run(fromAddress);
+      this.db.prepare("DELETE FROM ws_remote WHERE agent = ?").run(from);
+      this.db.prepare("UPDATE sessions SET merged_into = ? WHERE id = ? OR merged_into = ?").run(into, from, from);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  retarget(id: string, to: string): void {
+    const message = this.message(id);
+    if (message === undefined || message.to === to) return;
+    const agent = message.from.slice(message.from.indexOf("/") + 1);
+    this.db.prepare("UPDATE messages SET to_addr = ? WHERE id = ?").run(to, id);
+    this.db
+      .prepare("UPDATE OR REPLACE conversations SET peer = ? WHERE thread = ? AND agent = ? AND peer = ?")
+      .run(to, message.thread, agent, message.to);
   }
 }

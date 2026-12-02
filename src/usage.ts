@@ -12,6 +12,7 @@ export const SUBCOMMANDS: Record<string, { usage: string; description: string }>
   done: { usage: "done <todo id> [workspace]", description: "tick off a workspace todo" },
   undo: { usage: "undo <todo id> [workspace]", description: "reopen a workspace todo" },
   drop: { usage: "drop <todo id> [workspace]", description: "remove a workspace todo" },
+  name: { usage: "name <new name>", description: "rename this session's agent" },
   restart: { usage: "restart", description: "restart the daemon, e.g. after an update" },
 };
 

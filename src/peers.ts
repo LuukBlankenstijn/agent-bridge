@@ -6,11 +6,11 @@ import { BlobRejected } from "./blobs.js";
 import { PeerError, peerUrl, type Bridge } from "./bridge.js";
 import { assertName, MAX_BODY_BYTES } from "./config.js";
 import type { Peer } from "./store.js";
-import { pemOf } from "./tls.js";
+import { pemOf, PROTOCOL, PROTOCOL_HEADER } from "./tls.js";
 
 const MAX_JSON_BYTES = 6 * MAX_BODY_BYTES + 64 * 1024;
 
-const receipt = z.object({ id: z.string(), state: z.enum(["delivered", "read"]), at: z.iso.datetime() });
+const receipt = z.object({ id: z.string(), state: z.enum(["delivered", "read", "expired"]), at: z.iso.datetime() });
 
 async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -42,6 +42,9 @@ function identify(bridge: Bridge, req: IncomingMessage): Peer {
     throw new PeerError(400, String(error));
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PeerError(400, "invalid x-agent-bridge-port");
+  if (Number(req.headers[PROTOCOL_HEADER] ?? 1) < PROTOCOL) {
+    throw new PeerError(426, `${bridge.identity.node} runs a newer agent-bridge; update agent-bridge on ${node} to 0.6.0 or later`);
+  }
   if (node === bridge.identity.node) throw new PeerError(403, `node name "${node}" is this machine's own name`);
   return bridge.learnPeer(node, cert.fingerprint256, pemOf(cert.raw), peerUrl(req.socket.remoteAddress ?? "", port), false);
 }
@@ -54,7 +57,8 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
     const caller = fingerprint === undefined ? undefined : bridge.store.peerByFingerprint(fingerprint);
     const level = caller === undefined ? "unknown" : bridge.store.level(caller.fingerprint);
     const seesAgents = caller !== undefined && caller.verified && (level === "known" || level === "trusted");
-    send(res, 200, { node: bridge.identity.node, agents: seesAgents ? bridge.store.agents() : [] });
+    const agents = seesAgents ? bridge.sessions.running().map((s) => ({ id: s.id, name: s.name })) : [];
+    send(res, 200, { node: bridge.identity.node, protocol: PROTOCOL, agents });
     return;
   }
   const peer = identify(bridge, req);
@@ -75,7 +79,7 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
     return;
   }
   if (req.method === "POST" && pathname === "/messages") {
-    send(res, 200, { state: bridge.receive(peer, await readJson(req)) });
+    send(res, 200, bridge.receive(peer, await readJson(req)));
     return;
   }
   const workspaceOp = /^\/workspaces\/([a-z]+)$/.exec(pathname);
@@ -87,7 +91,11 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
     if (!peer.verified) throw new PeerError(403, "receipts are accepted only from known machines");
     const parsed = receipt.safeParse(await readJson(req));
     if (!parsed.success) throw new PeerError(400, parsed.error.message);
-    bridge.store.applyReceipt(peer.node, parsed.data.id, parsed.data.state, parsed.data.at);
+    const { id, state, at } = parsed.data;
+    if (state === "expired") {
+      const message = bridge.store.expireSent(peer.node, id);
+      if (message !== undefined) bridge.emit("undelivered", { message, problem: "expired" });
+    } else bridge.store.applyReceipt(peer.node, id, state, at);
     send(res, 200);
     return;
   }

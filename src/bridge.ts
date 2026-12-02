@@ -4,8 +4,9 @@ import { basename, isAbsolute } from "node:path";
 import { z } from "zod";
 import { Blobs } from "./blobs.js";
 import { assertName, loadConfig, MAX_BODY_BYTES, paths, type Config } from "./config.js";
+import { Sessions } from "./sessions.js";
 import { newId, nodeOf, now, Store, type ConversationRequest, type MachineLevel, type Message, type Peer } from "./store.js";
-import { fetchCert, peerRequest, type Identity } from "./tls.js";
+import { fetchCert, peerRequest, PROTOCOL, type Identity } from "./tls.js";
 import { Workspaces } from "./workspace.js";
 
 export interface SendInput {
@@ -21,6 +22,14 @@ export interface SendResult {
   thread: string;
   to: string;
   state: Message["state"];
+  online?: boolean;
+  note?: string;
+}
+
+export interface Delivery {
+  state: "delivered" | "held";
+  to: string;
+  online: boolean;
 }
 
 export interface RequestEvent extends ConversationRequest {
@@ -29,11 +38,13 @@ export interface RequestEvent extends ConversationRequest {
 
 export interface UndeliveredEvent {
   message: Message;
-  problem: "held" | "failed" | "retrying";
+  problem: "held" | "failed" | "retrying" | "expired";
   error?: string;
 }
 
 const MAX_UNTRUSTED_PEERS = 50;
+
+const OFFLINE_NOTE = "the agent is not running; it gets this message when its session resumes, unless the mailbox expires first";
 
 const singleLine = /^[^\r\n]*$/;
 
@@ -42,6 +53,7 @@ const remoteMessage = z.object({
   thread: z.string().regex(/^[0-9a-f]{12}$/),
   inReplyTo: z.string().regex(/^[0-9a-f]{12}$/).nullable(),
   from: z.string(),
+  fromName: z.string().max(64).nullable(),
   to: z.string(),
   subject: z.string().max(1000).regex(singleLine),
   body: z.string(),
@@ -85,6 +97,7 @@ export class Bridge extends EventEmitter {
   readonly blobs: Blobs;
   readonly identity: Identity;
   readonly workspaces: Workspaces;
+  readonly sessions: Sessions;
 
   constructor(readonly dir: string) {
     super();
@@ -99,6 +112,7 @@ export class Bridge extends EventEmitter {
       key: readFileSync(p.key, "utf8"),
     };
     this.workspaces = new Workspaces(this);
+    this.sessions = new Sessions(this);
   }
 
   config(): Config {
@@ -125,9 +139,15 @@ export class Bridge extends EventEmitter {
       assertName("agent", agent);
       return `${await this.contact(to.slice(at + 1))}/${agent}`;
     }
-    const address = to.includes("/") ? to : this.address(to);
-    splitAddress(address);
-    return address;
+    const { node, agent } = splitAddress(to.includes("/") ? to : this.address(to));
+    return node === this.identity.node ? this.address(this.localAgent(agent)) : `${node}/${agent}`;
+  }
+
+  localAgent(nameOrId: string): string {
+    const id = this.sessions.resolve(nameOrId);
+    if (id !== undefined) return id;
+    const running = this.sessions.running().map((s) => `${s.name} (${s.id})`);
+    throw new Error(`no agent named "${nameOrId}" is running on this machine; running: ${running.join(", ") || "none"}`);
   }
 
   async contact(host: string): Promise<string> {
@@ -136,7 +156,8 @@ export class Bridge extends EventEmitter {
     const endpoint = await fetchCert(target);
     const hello = await peerRequest(endpoint, this.identity, "GET", "/hello");
     if (hello.status !== 200) throw new Error(`${target} answered HTTP ${hello.status}: ${hello.body.trim()}`);
-    const { node } = z.object({ node: z.string() }).parse(JSON.parse(hello.body));
+    const { node, protocol } = z.object({ node: z.string(), protocol: z.number().default(1) }).parse(JSON.parse(hello.body));
+    if (protocol < PROTOCOL) throw new Error(`${node} at ${target} runs an older agent-bridge; update it there to 0.6.0 or later`);
     assertName("node", node);
     if (node === this.identity.node) throw new Error(`${target} is this machine`);
     this.learnPeer(node, endpoint.fingerprint, endpoint.cert, target, true);
@@ -183,9 +204,6 @@ export class Bridge extends EventEmitter {
     const to = await this.resolve(input.to);
     const target = splitAddress(to);
     const local = target.node === this.identity.node;
-    if (local && !this.store.agentExists(target.agent)) {
-      throw new Error(`no agent "${target.agent}" on this machine; known agents: ${this.store.agents().join(", ")}`);
-    }
     if (!local && this.store.peer(target.node) === undefined) {
       throw new Error(`unknown machine "${target.node}"; address it once as agent@host to make contact`);
     }
@@ -201,6 +219,7 @@ export class Bridge extends EventEmitter {
       thread,
       inReplyTo: original?.id ?? null,
       from,
+      fromName: this.store.session(agent)?.name ?? null,
       to,
       subject: input.subject,
       body: input.body,
@@ -213,40 +232,41 @@ export class Bridge extends EventEmitter {
     this.store.insertMessage(message);
 
     this.emit(local ? "message" : "queued", message);
-    return { id, thread, to, state };
+    if (!local) return { id, thread, to, state, note: "you are told if the agent is not running when it arrives" };
+    const online = this.sessions.isLive(target.agent);
+    return { id, thread, to, state, online, ...(online ? {} : { note: OFFLINE_NOTE }) };
   }
 
-  receive(peer: Peer, payload: unknown): "delivered" | "held" {
+  receive(peer: Peer, payload: unknown): Delivery {
     const parsed = remoteMessage.safeParse(payload);
     if (!parsed.success) throw new PeerError(400, `invalid message: ${parsed.error.message}`);
     const m = parsed.data;
     const from = splitAddress(m.from);
-    const to = splitAddress(m.to);
+    const target = splitAddress(m.to);
     if (from.node !== peer.node) throw new PeerError(403, `peer ${peer.node} cannot send as ${m.from}`);
-    if (to.node !== this.identity.node || !this.store.agentExists(to.agent)) {
-      throw new PeerError(404, `no agent ${m.to} here`);
-    }
+    const agent = target.node === this.identity.node ? this.sessions.resolve(target.agent) : undefined;
+    if (agent === undefined) throw new PeerError(404, `no agent ${m.to} here`);
     if (Buffer.byteLength(m.body) > MAX_BODY_BYTES) throw new PeerError(413, "body too large");
     const level = this.store.level(peer.fingerprint);
     if (level === "blocked") throw new PeerError(403, "this machine is blocked here");
     const autoAccepted =
       (level === "known" || level === "trusted") &&
-      this.store.conversation(m.thread, to.agent, m.from)?.status !== "revoked";
-    const allowed = peer.verified && (this.store.isApproved(m.thread, to.agent, m.from) || autoAccepted);
+      this.store.conversation(m.thread, agent, m.from)?.status !== "revoked";
+    const allowed = peer.verified && (this.store.isApproved(m.thread, agent, m.from) || autoAccepted);
     if (allowed) {
       const missing = m.attachments.filter((a) => !this.blobs.has(a.sha256));
       if (missing.length > 0) throw new PeerError(409, `missing attachments: ${missing.map((a) => a.sha256).join(", ")}`);
     }
 
-    const message: Message = { ...m, state: allowed ? "delivered" : "held", readAt: null, lastError: null };
+    const message: Message = { ...m, to: this.address(agent), state: allowed ? "delivered" : "held", readAt: null, lastError: null };
     if (this.store.insertMessage(message, peer.fingerprint)) {
-      this.store.incoming(m.thread, to.agent, m.from);
+      this.store.incoming(m.thread, agent, m.from);
       if (allowed) {
-        this.store.approve(m.thread, to.agent);
+        this.store.approve(m.thread, agent);
         this.emit("message", message);
-      } else if (this.store.heldIn(m.thread, m.to).length === 1) {
+      } else if (this.store.heldIn(m.thread, message.to).length === 1) {
         this.emit("request", {
-          agent: to.agent,
+          agent,
           thread: m.thread,
           from: m.from,
           node: peer.node,
@@ -257,7 +277,12 @@ export class Bridge extends EventEmitter {
         });
       }
     }
-    return this.store.message(m.id)?.state === "held" ? "held" : "delivered";
+    const stored = this.store.message(m.id)!;
+    return {
+      state: stored.state === "held" ? "held" : "delivered",
+      to: stored.to,
+      online: stored.state === "held" || this.sessions.isLive(splitAddress(stored.to).agent),
+    };
   }
 
   accept(agent: string, thread: string): { peers: string[]; released: number } {

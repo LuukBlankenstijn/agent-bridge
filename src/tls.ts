@@ -54,6 +54,9 @@ export function fetchCert(url: string): Promise<PinnedEndpoint> {
   return promise;
 }
 
+export const PROTOCOL = 2;
+export const PROTOCOL_HEADER = "x-agent-bridge-protocol";
+
 export function peerRequest(
   endpoint: PinnedEndpoint,
   identity: Identity,
@@ -64,6 +67,7 @@ export function peerRequest(
   const headers: Record<string, string | number> = {
     "x-agent-bridge-node": identity.node,
     "x-agent-bridge-port": identity.peerPort,
+    [PROTOCOL_HEADER]: PROTOCOL,
   };
   const payload = options.json === undefined ? undefined : Buffer.from(JSON.stringify(options.json));
   if (payload) {

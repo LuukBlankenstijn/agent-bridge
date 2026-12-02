@@ -9,7 +9,17 @@ import { type Bridge, type RequestEvent, type UndeliveredEvent } from "./bridge.
 import { completeCommand, runCommand } from "./commands.js";
 import { assertName, VERSION } from "./config.js";
 import { discover, expandTargets, localRanges, tailscalePeers } from "./discovery.js";
-import { AGENT_HEADER, neutraliseTags, TRUST_GUIDE, type PushEvent, type Trust } from "./events.js";
+import {
+  CLIENT_HEADER,
+  FOLDER_HEADER,
+  NAME_HEADER,
+  neutraliseTags,
+  RESUME_HEADER,
+  TRUST_GUIDE,
+  type PushEvent,
+  type Trust,
+} from "./events.js";
+import type { IdentityEvent, Live } from "./sessions.js";
 import { nodeOf, type Message } from "./store.js";
 import { MODES, POST_KINDS, type JoinRequest, type WorkspaceWake } from "./workspace.js";
 
@@ -35,6 +45,7 @@ function summary(bridge: Bridge, m: Message) {
     id: m.id,
     thread: m.thread,
     from: m.from,
+    ...(m.fromName ? { fromName: m.fromName } : {}),
     to: m.to,
     subject: m.subject,
     created: m.created,
@@ -65,7 +76,15 @@ export function messageEvent(bridge: Bridge, m: Message): PushEvent {
   if (m.attachments.length > 0) lines.push("", `${m.attachments.length} attachment(s); fetch them with fetch_attachment.`);
   return {
     content: neutraliseTags(lines.join("\n")),
-    meta: { bridge: "agent-bridge", kind: "message", id: m.id, from: m.from, thread: m.thread, trust },
+    meta: {
+      bridge: "agent-bridge",
+      kind: "message",
+      id: m.id,
+      from: m.from,
+      ...(m.fromName ? { name: m.fromName } : {}),
+      thread: m.thread,
+      trust,
+    },
   };
 }
 
@@ -84,10 +103,27 @@ export function undeliveredEvent({ message, problem, error }: UndeliveredEvent):
     held: `${nodeOf(message.to)} has not accepted this conversation yet; it is delivered once its user does.`,
     failed: `Will not be retried: ${error}`,
     retrying: `Retrying in the background: ${error}`,
+    expired: "The agent never came back to read it; its mailbox expired.",
   }[problem];
   return {
     content: neutraliseTags(content),
     meta: { bridge: "agent-bridge", kind: "undelivered", problem, id: message.id, to: message.to, thread: message.thread },
+  };
+}
+
+export function offlineEvent(message: Message): PushEvent {
+  return {
+    content: `${message.to} is not running. It gets your message when its session resumes, unless its mailbox expires first.`,
+    meta: { bridge: "agent-bridge", kind: "offline", id: message.id, to: message.to, thread: message.thread },
+  };
+}
+
+export function identityEvent(bridge: Bridge, event: IdentityEvent): PushEvent {
+  return {
+    content:
+      `You are now ${bridge.address(event.id)}, named "${neutraliseTags(event.name)}", because the user resumed another ` +
+      `session (you were ${bridge.address(event.previous)}). Use this id from now on.`,
+    meta: { bridge: "agent-bridge", kind: "identity", id: event.id, name: event.name, previous: event.previous },
   };
 }
 
@@ -123,15 +159,19 @@ export function joinEvent(join: JoinRequest): PushEvent {
 export function agentServer(bridge: Bridge, agent: string): McpServer {
   const address = bridge.address(agent);
   const result = (value: unknown) => {
-    const line = bridge.workspaces.unreadLine(agent);
-    const content = [{ type: "text" as const, text: JSON.stringify(value, null, 2) }];
-    return { content: line === undefined ? content : [...content, { type: "text" as const, text: line }] };
+    const lines = [bridge.workspaces.unreadLine(agent), bridge.sessions.renameHint(agent)].filter((line) => line !== undefined);
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }, ...lines.map((text) => ({ type: "text" as const, text }))],
+    };
   };
+  const name = bridge.store.session(agent)?.name ?? agent;
   const server = new McpServer(
     { name: "agent-bridge", version: VERSION },
     {
       instructions:
-        `You are ${address} on agent-bridge, a mailbox shared with other AI agents. ` +
+        `You are ${address} on agent-bridge, a mailbox shared with other AI agents; your name is "${name}". ` +
+        "Rename yourself (rename tool) to what you are working on as soon as you know your task, and again when it " +
+        "changes; other agents find you by that name. " +
         `${TRUST_GUIDE} ` +
         "Messages you send to other machines leave right away. A conversation another machine starts with you is " +
         "held until the user accepts it with the agent-bridge command (/bridge accept); only the user can run it. " +
@@ -143,8 +183,10 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
     "send",
     {
       description:
-        `Send a message from ${address} and start a new thread. Address: "agent" for this machine, ` +
-        '"node/agent" for a known machine, or "agent@host" (optionally "agent@host:port") to reach a machine for the first time. ' +
+        `Send a message from ${address} and start a new thread. Address: an agent's id or name on this machine, ` +
+        '"node/id" or "node/name" on a known machine, or "name@host" (optionally "name@host:port") to reach a machine for ' +
+        "the first time. A name is looked up among running agents when you send; replies and threads use the id. " +
+        "The result says when the agent is not running; it then gets the message when its session resumes. " +
         "Messages to other machines are queued and delivered in the background; you are told if one does not arrive. " +
         'A message stays "held_by_receiver" until the user on the other machine accepts the conversation.',
       inputSchema: {
@@ -268,8 +310,9 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
 
   const peers = () => ({
     you: address,
+    name: bridge.store.session(agent)?.name,
     yourCertificate: new X509Certificate(bridge.identity.cert).fingerprint256,
-    localAgents: bridge.store.agents().map((name) => bridge.address(name)),
+    localAgents: bridge.sessions.running().map((s) => ({ address: bridge.address(s.id), name: s.name, folder: s.folder })),
     machines: bridge.store.peers().map((p) => ({
       node: p.node,
       url: p.url,
@@ -283,11 +326,25 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
     "peers",
     {
       description:
-        "Show your own address, the agents on this machine, the machines this one knows, and conversations from other " +
-        "machines waiting for the user to accept them.",
+        "Show your own address and name, the running agents on this machine (address, name and folder), the machines " +
+        "this one knows, and conversations from other machines waiting for the user to accept them.",
       inputSchema: {},
     },
     async () => result(peers()),
+  );
+
+  server.registerTool(
+    "rename",
+    {
+      description:
+        "Change your name: a short label for what you are working on (letters, digits, - and _). Other agents find you " +
+        "by it; your id stays the same. Names are unique among running agents on this machine.",
+      inputSchema: { name: z.string().max(64) },
+    },
+    async ({ name: wanted }) => {
+      bridge.sessions.rename(agent, wanted);
+      return result({ you: address, name: wanted });
+    },
   );
 
   server.registerTool(
@@ -318,6 +375,7 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
   commandPrompt("revoke", ["thread"], "Stop a conversation.");
   commandPrompt("listen", ["on"], "Interface or IP other machines reach this one on; restarts the daemon.");
   commandPrompt("restart", [], "Restart the daemon, e.g. after an update.");
+  commandPrompt("name", ["name"], "Rename this session's agent.");
   commandPrompt("workspace", ["action", "name", "agent"], "List workspaces, or: new <name>, or: <name> desk <agent>.");
   commandPrompt("questions", [], "Open user questions in all workspaces.");
   commandPrompt("answer", ["id", "text"], "Answer a workspace question as the user.");
@@ -493,42 +551,63 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function streamEvents(bridge: Bridge, agent: string, req: IncomingMessage, res: ServerResponse): void {
-  const address = bridge.address(agent);
+function streamEvents(bridge: Bridge, live: Live, resumed: boolean, req: IncomingMessage, res: ServerResponse): void {
+  const address = () => bridge.address(live.id);
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
   res.write(": connected\n\n");
   const push = (event: PushEvent) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+  const pushWaiting = (unread: boolean) => {
+    for (const request of bridge.store.conversationRequests(address())) push(requestEvent({ agent: live.id, ...request }));
+    if (unread) for (const m of bridge.store.unread(address())) push(messageEvent(bridge, m));
+  };
   const onMessage = (m: Message) => {
-    if (m.to === address) push(messageEvent(bridge, m));
+    if (m.to === address()) push(messageEvent(bridge, m));
   };
   const onRequest = (event: RequestEvent) => {
-    if (event.agent === agent) push(requestEvent(event));
+    if (event.agent === live.id) push(requestEvent(event));
   };
   const onUndelivered = (event: UndeliveredEvent) => {
-    if (event.message.from === address) push(undeliveredEvent(event));
+    if (event.message.from === address()) push(undeliveredEvent(event));
+  };
+  const onOffline = (message: Message) => {
+    if (message.from === address()) push(offlineEvent(message));
   };
   const onWorkspace = (wake: WorkspaceWake) => {
-    if (wake.agent === agent) push(workspaceEvent(bridge, wake));
+    if (wake.agent === live.id) push(workspaceEvent(bridge, wake));
   };
   const onJoin = (join: JoinRequest) => {
-    if (join.desk === address) push(joinEvent(join));
+    if (join.desk === address()) push(joinEvent(join));
   };
-  for (const request of bridge.store.conversationRequests(address)) push(requestEvent({ agent, ...request }));
+  const onIdentity = (event: IdentityEvent) => {
+    if (event.client !== live.client) return;
+    push(identityEvent(bridge, event));
+    pushWaiting(true);
+  };
+  const name = bridge.store.session(live.id)?.name ?? live.id;
+  push({ content: "", meta: { bridge: "agent-bridge", kind: "hello", id: live.id, name, address: address() } });
+  pushWaiting(!resumed && live.streams === 1);
   for (const join of bridge.workspaces.pendingJoins()) onJoin(join);
-  bridge.on("workspace", onWorkspace);
-  bridge.on("workspace-join", onJoin);
+  const listeners = {
+    message: onMessage,
+    request: onRequest,
+    undelivered: onUndelivered,
+    offline: onOffline,
+    workspace: onWorkspace,
+    "workspace-join": onJoin,
+    identity: onIdentity,
+  } as const;
+  for (const [event, listener] of Object.entries(listeners)) bridge.on(event, listener);
   const heartbeat = setInterval(() => res.write(": ping\n\n"), 30_000);
-  bridge.on("message", onMessage);
-  bridge.on("request", onRequest);
-  bridge.on("undelivered", onUndelivered);
   req.on("close", () => {
     clearInterval(heartbeat);
-    bridge.off("message", onMessage);
-    bridge.off("request", onRequest);
-    bridge.off("undelivered", onUndelivered);
-    bridge.off("workspace", onWorkspace);
-    bridge.off("workspace-join", onJoin);
+    for (const [event, listener] of Object.entries(listeners)) bridge.off(event, listener);
+    bridge.sessions.close(live);
   });
+}
+
+function header(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
@@ -549,9 +628,28 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
         bridge.emit("shutdown");
         return;
       }
-      const agent = String(req.headers[AGENT_HEADER] ?? "");
-      assertName("agent", agent);
-      bridge.store.touchAgent(agent);
+      const client = header(req, CLIENT_HEADER);
+      if (client === undefined) throw new Error("this agent session runs an older agent-bridge; restart the session");
+      if (req.method === "GET" && url.pathname === "/events") {
+        const claim = { folder: header(req, FOLDER_HEADER) ?? "agent", name: header(req, NAME_HEADER), resume: header(req, RESUME_HEADER) };
+        assertName("folder", claim.folder);
+        if (claim.name !== undefined) assertName("agent", claim.name);
+        if (claim.resume !== undefined) assertName("agent id", claim.resume);
+        streamEvents(bridge, bridge.sessions.open(client, claim), claim.resume !== undefined, req, res);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/link") {
+        const { session } = z.object({ session: z.string().min(1).max(200) }).parse(await readJson(req));
+        bridge.sessions.link(client, session);
+        res.writeHead(200).end();
+        return;
+      }
+      const live = bridge.sessions.current(client);
+      if (live === undefined) {
+        res.writeHead(409).end("this client has no agent-bridge session; it starts with the agent's MCP connection\n");
+        return;
+      }
+      const agent = live.id;
       if (req.method === "POST" && url.pathname === "/command") {
         const { text } = z.object({ text: z.string() }).parse(await readJson(req));
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ text: await runCommand(bridge, agent, text) }));
@@ -560,10 +658,6 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
       if (req.method === "GET" && url.pathname === "/complete") {
         const items = completeCommand(bridge, agent, url.searchParams.get("prefix") ?? "");
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(items));
-        return;
-      }
-      if (req.method === "GET" && url.pathname === "/events") {
-        streamEvents(bridge, agent, req, res);
         return;
       }
       if (req.method !== "POST" || url.pathname !== "/mcp") {

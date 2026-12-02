@@ -11,7 +11,11 @@ const RETRYABLE_CLIENT_ERRORS = new Set([401, 408, 409, 429]);
 
 class PermanentFailure extends Error {}
 
-const deliveryAnswer = z.object({ state: z.enum(["delivered", "held"]) });
+const deliveryAnswer = z.object({
+  state: z.enum(["delivered", "held"]),
+  to: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}\/[a-z0-9][a-z0-9_-]{0,63}$/i),
+  online: z.boolean(),
+});
 
 function expectOk(response: PeerResponse, what: string): void {
   if (response.status === 200) return;
@@ -69,10 +73,13 @@ export class Outbox {
         continue;
       }
       try {
-        const state = await this.deliver(this.peer(node), message);
-        this.bridge.store.markSent(message.id, state);
+        const delivery = await this.deliver(this.peer(node), message);
+        this.bridge.store.retarget(message.id, delivery.to);
+        const sent = { ...message, to: delivery.to };
+        this.bridge.store.markSent(message.id, delivery.state);
         this.backoff.delete(node);
-        if (state === "held_by_receiver") this.bridge.emit("undelivered", { message, problem: "held" });
+        if (delivery.state === "held_by_receiver") this.bridge.emit("undelivered", { message: sent, problem: "held" });
+        else if (!delivery.online) this.bridge.emit("offline", sent);
       } catch (error) {
         if (error instanceof PermanentFailure) {
           this.bridge.store.markFailed(message.id, error.message);
@@ -121,13 +128,14 @@ export class Outbox {
     this.backoff.set(node, { until: Date.now() + delay, delay });
   }
 
-  private async deliver(peer: Peer, message: Message): Promise<"delivered" | "held_by_receiver"> {
+  private async deliver(peer: Peer, message: Message): Promise<{ state: "delivered" | "held_by_receiver"; to: string; online: boolean }> {
     const identity = this.bridge.identity;
     const payload: RemoteMessage = {
       id: message.id,
       thread: message.thread,
       inReplyTo: message.inReplyTo,
       from: message.from,
+      fromName: message.fromName,
       to: message.to,
       subject: message.subject,
       body: message.body,
@@ -149,7 +157,10 @@ export class Outbox {
       response = await peerRequest(peer, identity, "POST", "/messages", { json: payload });
     }
     expectOk(response, "delivery");
-    const { state } = deliveryAnswer.parse(JSON.parse(response.body));
-    return state === "held" ? "held_by_receiver" : "delivered";
+    const answer = deliveryAnswer.safeParse(JSON.parse(response.body));
+    if (!answer.success) throw new PermanentFailure(`${peer.node} runs an older agent-bridge; update it there to 0.6.0 or later`);
+    const { state, to, online } = answer.data;
+    if (nodeOf(to) !== peer.node) throw new PermanentFailure(`${peer.node} answered with an address of another machine: ${to}`);
+    return { state: state === "held" ? "held_by_receiver" : "delivered", to, online };
   }
 }

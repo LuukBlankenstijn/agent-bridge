@@ -334,8 +334,13 @@ export class Workspaces {
     else this.db.prepare("DELETE FROM ws_follows WHERE workspace = ? AND root = ? AND address = ?").run(name, root, address);
   }
 
+  private agentAddress(ref: string): string {
+    const { node, agent } = splitAddress(ref.includes("/") ? ref : `${this.me}/${ref}`);
+    return node === this.me ? this.bridge.address(this.bridge.localAgent(agent)) : ref;
+  }
+
   setDesk(name: string, agent: string): void {
-    const address = agent.includes("/") ? agent : this.bridge.address(agent);
+    const address = this.agentAddress(agent);
     if (this.member(name, address)?.status !== "joined") throw new Error(`${address} is not a member of "${name}"`);
     this.db.prepare("UPDATE ws_workspaces SET desk = ? WHERE name = ?").run(address, name);
   }
@@ -355,8 +360,15 @@ export class Workspaces {
     const parent = input.replyTo === undefined ? undefined : this.post(name, input.replyTo);
     if (input.kind === "answer" && parent?.kind !== "question") throw new PeerError(400, "an answer must reply to a question");
     if (input.kind === "answer" && input.source === undefined) throw new PeerError(400, 'an answer needs source "user" or "desk"');
-    const to = (input.to ?? []).map((t) => (t.includes("/") ? t : `${nodeOf(author)}/${t}`));
-    for (const t of to) splitAddress(t);
+    const to = (input.to ?? []).map((t) => {
+      const { node, agent } = splitAddress(t.includes("/") ? t : `${nodeOf(author)}/${t}`);
+      const id = node === this.me ? this.bridge.sessions.resolve(agent) : agent;
+      const address = `${node}/${id}`;
+      if (id === undefined || this.member(name, address)?.status !== "joined") {
+        throw new PeerError(400, `${t} is not a member of "${name}"; members: ${this.hostInfo(name).members.map((m) => m.address).join(", ")}`);
+      }
+      return address;
+    });
     const id = newId();
     const post: Post = {
       id,
@@ -430,12 +442,20 @@ export class Workspaces {
       .map(toPost);
   }
 
-  hostInfo(name: string): { desk: string; members: { address: string; mode: Mode; status: string }[]; openTodos: number } {
+  hostInfo(name: string): {
+    desk: string;
+    members: { address: string; name?: string; mode: Mode; status: string }[];
+    openTodos: number;
+  } {
     const { desk } = this.hosted(name);
     const members = this.db
       .prepare("SELECT address, mode, status FROM ws_members WHERE workspace = ? ORDER BY address")
       .all(name)
-      .map((r) => ({ address: String(r.address), mode: String(r.mode) as Mode, status: String(r.status) }));
+      .map((r) => {
+        const { node, agent } = splitAddress(String(r.address));
+        const agentName = node === this.me ? this.bridge.store.session(agent)?.name : undefined;
+        return { address: String(r.address), ...(agentName ? { name: agentName } : {}), mode: String(r.mode) as Mode, status: String(r.status) };
+      });
     return { desk, members, openTodos: this.hostTodos(name, false).length };
   }
 
@@ -535,7 +555,7 @@ export class Workspaces {
 
   async publish(agent: string, ref: string, input: PostInput): Promise<Post> {
     const { name, host } = await this.locate(ref);
-    const to = input.to?.map((t) => (t.includes("/") ? t : this.bridge.address(t)));
+    const to = input.to?.map((t) => this.agentAddress(t));
     const payload = { ...input, to };
     if (host === this.me) return this.hostPost(name, this.bridge.address(agent), payload);
     return postSchema.parse(await this.remote(host, "post", { workspace: name, agent, input: payload }));

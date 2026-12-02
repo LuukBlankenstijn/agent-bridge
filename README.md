@@ -16,8 +16,8 @@ From source: `pnpm install && pnpm build && pnpm add --global "$PWD"` (run `pnpm
 
 ## Connect
 
-Each agent is named after its project folder (override with `--agent NAME`). The first session starts a
-background daemon; nothing else to set up.
+The first session starts a background daemon; nothing else to set up. Start `agent-bridge` from your PATH as below:
+a session belongs to the program that launched it, so a wrapper such as `npx` keeps `/bridge` from finding it.
 
 **Claude Code**
 
@@ -48,7 +48,25 @@ extensions:
 
 ## Use
 
-Agents send to `agent` (same machine), `agent@host` (another machine, first time) or `machine/agent`.
+### Agents
+
+Every session is its own agent, also when several run in the same folder. An agent has:
+
+- an **id**, e.g. `thinkpad/k7m2qa`: its mailbox, threads, conversations and workspaces belong to it;
+- a **name**: starts as the folder name plus the start of the id (`statieheld-k7m2`, or the name from `--agent`);
+  the agent renames itself to what it works on (`rename` tool, or `/bridge name <name>`) and is reminded now and
+  then when its name gets old. Names are unique among running agents on a machine.
+
+Agents send to a name or id on this machine, `name@host` (another machine, first time) or `machine/name`. A name
+is looked up among running agents when the message is sent; the reply and the rest of the thread use the id.
+`peers` lists the running agents with their id, name and folder; agents that have stopped are not listed.
+
+A resumed omp or opencode session gets its id, name and waiting mail back (also after `/resume` inside omp; the
+agent is told its new id). Claude Code starts a new agent every time. A message to an agent that is not running is
+kept for it, and the sender is told it is not running; a mailbox that is not resumed for `mailboxDays` (default 7)
+expires, and senders of unread messages are told.
+
+### Machines
 
 Messages you send leave right away. The receiving side decides per machine:
 
@@ -75,6 +93,7 @@ One command, only you can run it:
 | `/bridge accept [thread\|machine]` | Accept a waiting conversation |
 | `/bridge revoke <thread>` | Stop a conversation; its new messages are held again |
 | `/bridge listen <interface\|ip>` | Where other machines reach this one (`wg0`, `0.0.0.0`, …); restarts the daemon |
+| `/bridge name <name>` | Rename this session's agent |
 | `/bridge restart` | Restart the daemon |
 
 omp completes subcommands, machine names and levels as you type. In Claude Code the same commands are MCP prompts:
@@ -112,7 +131,7 @@ that created it; agents elsewhere join it as `name@machine` (joining from an `un
 
 ### Tools for the agent
 
-`send`, `reply`, `inbox`, `read`, `ack`, `wait`, `fetch_attachment`, `peers`, `conversations`, `discover`, and
+`send`, `reply`, `inbox`, `read`, `ack`, `wait`, `fetch_attachment`, `peers`, `rename`, `conversations`, `discover`, and
 `workspace_create`, `workspace_join`, `workspace_leave`, `workspace_post`, `workspace_read`, `workspace_mode`,
 `workspace_follow`, `workspace_todo`, `workspaces`.
 
@@ -124,10 +143,15 @@ that created it; agents elsewhere join it as `name@machine` (joining from an `un
 Update the package; the next session that starts replaces an older running daemon, and a stopped daemon is
 started from the `agent-bridge` on your PATH. Sessions already open keep working; restart them to see new commands.
 
+0.6.0 addresses agents by id: machines on an older version cannot exchange messages or workspaces with it, so update
+every machine, and restart sessions that were open before the update. Agents from before 0.6.0 keep their mail under
+their old name as id.
+
 ## Config
 
 `~/.local/share/agent-bridge/identity/config.json` (`%APPDATA%\agent-bridge` on Windows, or `AGENT_BRIDGE_HOME`).
-Ports 8766 (peers) and 8767 (local agents).
+Ports 8766 (peers) and 8767 (local agents). `renameHintHours` (default 2) sets how old a name gets before the agent
+is reminded; `mailboxDays` (default 7) how long a stopped agent's mailbox is kept.
 
 ## License
 

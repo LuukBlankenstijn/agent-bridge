@@ -24,7 +24,7 @@ function help(): string {
 
 function machines(bridge: Bridge, agent: string): string {
   const address = bridge.address(agent);
-  const lines = [`You are ${address}.`, "", "Machines:"];
+  const lines = [`You are ${address}, named "${bridge.store.session(agent)?.name ?? agent}".`, "", "Machines:"];
   const peers = bridge.store.peers();
   for (const p of peers) lines.push(`  ${p.node}  ${bridge.store.level(p.fingerprint)}  ${p.url}  ${p.fingerprint}`);
   if (peers.length === 0) lines.push("  none yet");
@@ -117,6 +117,10 @@ export async function runCommand(bridge: Bridge, agent: string, text: string): P
         return `${machines(bridge, agent)}\n\n${help()}`;
       case "machines":
         return machines(bridge, agent);
+      case "name":
+        if (args.length !== 1) return `Usage: /bridge ${SUBCOMMANDS.name.usage}`;
+        bridge.sessions.rename(agent, args[0]);
+        return `${bridge.address(agent)} is now named "${args[0]}".`;
       case "machine":
         return machine(bridge, args[0], args[1], args[2]);
       case "accept": {

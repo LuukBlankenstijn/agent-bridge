@@ -8,6 +8,7 @@ import { Outbox } from "./outbox.js";
 import { startPeerServer } from "./peers.js";
 
 const PEER_RETRY_MS = 30_000;
+const EXPIRY_INTERVAL_MS = 3_600_000;
 
 export interface Daemon {
   bridge: Bridge;
@@ -35,11 +36,14 @@ export async function startDaemon(dir = dataDir(), outboxIntervalMs?: number): P
   });
   const outbox = new Outbox(bridge, outboxIntervalMs);
   outbox.start();
+  const expiry = setInterval(() => bridge.sessions.expire(), EXPIRY_INTERVAL_MS);
   return {
     bridge,
     async close() {
       clearTimeout(retry);
+      clearInterval(expiry);
       await outbox.stop();
+      bridge.sessions.endAll();
       peerServer?.closeAllConnections();
       mcpServer.closeAllConnections();
       const servers = peerServer === undefined ? [mcpServer] : [peerServer, mcpServer];

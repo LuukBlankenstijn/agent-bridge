@@ -1,5 +1,5 @@
-import { dataDir, defaultAgentName, ensureSetup } from "./config.js";
-import { completeCommand, pushEvent, renderEvent, sendCommand } from "./events.js";
+import { dataDir, ensureSetup, type Config } from "./config.js";
+import { completeCommand, linkSession, pushEvent, renderEvent, sendCommand } from "./events.js";
 import { ensureDaemon } from "./launch.js";
 import { USAGE } from "./usage.js";
 
@@ -9,8 +9,8 @@ interface McpNotification {
   params: unknown;
 }
 
-interface CommandContext {
-  cwd: string;
+interface SessionContext {
+  sessionManager: { getSessionId(): string };
 }
 
 interface Completion {
@@ -21,27 +21,34 @@ interface Completion {
 
 interface OmpExtensionApi {
   on(event: "mcp_notification", handler: (event: McpNotification) => void): void;
+  on(event: "session_start" | "session_switch", handler: (event: unknown, ctx: SessionContext) => Promise<void>): void;
   sendUserMessage(content: string, options: { deliverAs: "aside"; attribution: "agent" }): void;
   sendMessage(message: { customType: string; content: string; display: boolean }): void;
   registerCommand(
     name: string,
     command: {
       description: string;
-      handler: (args: string, ctx: CommandContext) => Promise<void>;
+      handler: (args: string) => Promise<void>;
       getArgumentCompletions: (prefix: string) => Promise<Completion[] | null>;
     },
   ): void;
 }
 
-async function run(agent: string, text: string): Promise<string> {
+const client = String(process.pid);
+
+async function daemon(): Promise<Config> {
   const dir = dataDir();
   const config = await ensureSetup(dir);
   await ensureDaemon(config, dir);
-  return sendCommand(config, agent, text);
+  return config;
 }
 
 export default function agentBridge(pi: OmpExtensionApi): void {
-  let agent = defaultAgentName();
+  const link = async (_event: unknown, ctx: SessionContext) => {
+    await linkSession(await daemon(), client, ctx.sessionManager.getSessionId()).catch(() => {});
+  };
+  pi.on("session_start", link);
+  pi.on("session_switch", link);
 
   pi.on("mcp_notification", (event) => {
     if (event.method !== "notifications/claude/channel") return;
@@ -55,14 +62,15 @@ export default function agentBridge(pi: OmpExtensionApi): void {
 
   pi.registerCommand("bridge", {
     description: `agent-bridge: ${USAGE}`,
-    async handler(args, ctx) {
-      agent = defaultAgentName(ctx.cwd);
-      const text = await run(agent, args).catch((error: unknown) => `agent-bridge failed: ${error}`);
+    async handler(args) {
+      const text = await daemon()
+        .then((config) => sendCommand(config, client, args))
+        .catch((error: unknown) => `agent-bridge failed: ${error}`);
       pi.sendMessage({ customType: "agent-bridge", content: text, display: true });
     },
     async getArgumentCompletions(prefix) {
       const config = await ensureSetup(dataDir());
-      const items = await completeCommand(config, agent, prefix).catch(() => []);
+      const items = await completeCommand(config, client, prefix).catch(() => []);
       return items.length > 0 ? items : null;
     },
   });

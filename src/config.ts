@@ -15,6 +15,8 @@ export interface Config {
   conversationIdleHours: number;
   waitCapSeconds: number;
   discover?: string[];
+  renameHintHours?: number;
+  mailboxDays?: number;
   adminToken: string;
 }
 
@@ -38,7 +40,7 @@ export function toName(raw: string): string {
   return name || "agent";
 }
 
-export function defaultAgentName(directory = process.cwd()): string {
+export function folderName(directory = process.cwd()): string {
   return toName(basename(directory));
 }
 
