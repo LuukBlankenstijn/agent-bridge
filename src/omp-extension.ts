@@ -11,7 +11,7 @@ import {
 import { dataDir, ensureSetup, loadConfig, uiSettings, type Config } from "./config.js";
 import { boardCommand, completeCommand, linkSession, pushEvent, readBoard, renderEvent, sendCommand } from "./events.js";
 import { ensureDaemon } from "./launch.js";
-import { boardPage, itemKey, PAGE_HINT, paint, type PageTheme } from "./omp-board.js";
+import { boardKey, boardPage, framePage, itemKey, type PageTheme } from "./omp-board.js";
 import { USAGE } from "./usage.js";
 
 interface McpNotification {
@@ -87,12 +87,6 @@ const client = String(process.pid);
 const EVENT_TYPE = "agent-bridge-event";
 const WIDGET = "agent-bridge";
 const RETRY_MS = 3_000;
-const KEYS = {
-  up: ["\x1b[A", "\x1bOA", "k"],
-  down: ["\x1b[B", "\x1bOB", "j"],
-  confirm: ["\r", "\n", " ", "\x1b[13u"],
-  close: ["\x1b", "\x1b[27u", "q"],
-};
 
 async function daemon(): Promise<Config> {
   const dir = dataDir();
@@ -206,7 +200,7 @@ export default function agentBridge(pi: OmpExtensionApi): void {
     let selected: string | undefined;
     let note = "";
     let top = 0;
-    const current = () => boardPage(board?.workspaces ?? [], host.size().columns - 2);
+    const current = () => boardPage(board?.workspaces ?? [], host.size().columns - 6);
     const index = (items: BoardItem[]) => Math.max(0, items.findIndex((item) => itemKey(item) === selected));
     const act = (text: string) => {
       note = "…";
@@ -219,43 +213,37 @@ export default function agentBridge(pi: OmpExtensionApi): void {
     repaintBoard = () => host.requestRender();
     return {
       render(width: number): readonly string[] {
-        const { lines, items } = current();
-        const at = index(items);
-        selected = items[at] === undefined ? undefined : itemKey(items[at]);
-        const height = Math.max(8, host.size().rows - 4);
-        const body = height - 4;
-        const line = lines.findIndex((l) => l.item === at);
-        if (line !== -1 && line < top) top = line;
-        if (line !== -1 && line >= top + body) top = line - body + 1;
-        top = Math.max(0, Math.min(top, lines.length - body));
-        const shown = paint(lines.slice(top, top + body), items.length === 0 ? -1 : at, theme);
-        const rule = (label: string) => theme.fg("border", `── ${label} ${"─".repeat(Math.max(0, width - label.length - 4))}`.slice(0, width));
-        return [
-          rule("agent-bridge board"),
-          ...shown,
-          ...Array.from({ length: body - shown.length }, () => ""),
-          theme.fg("muted", ` ${note === "" ? PAGE_HINT : note}`.slice(0, width)),
-          rule(lines.length > body ? `${top + 1}-${Math.min(lines.length, top + body)} of ${lines.length}` : ""),
-        ];
+        const page = current();
+        const at = index(page.items);
+        selected = page.items[at] === undefined ? undefined : itemKey(page.items[at]);
+        const height = Math.max(10, Math.min(host.size().rows - 4, page.lines.length + 4));
+        const body = height - 3;
+        const line = page.lines.findIndex((l) => l.item === at);
+        if (line !== -1 && line < top) top = Math.max(0, line - 1);
+        if (line !== -1 && line >= top + body) top = line - body + 2;
+        top = Math.max(0, Math.min(top, page.lines.length - body));
+        const selectedIndex = page.items.length === 0 ? -1 : at;
+        return framePage(page, board?.workspaces ?? [], selectedIndex, top, { width, height }, note, theme);
       },
       handleInput(data: string) {
+        const key = boardKey(data);
+        if (key === undefined) return;
+        if (key === "close") return done(undefined);
+        if (key === "add") return done({ kind: "add" });
         const { items } = current();
         const at = index(items);
         const item = items[at];
-        const move = (by: number) => {
-          const next = items[Math.max(0, Math.min(items.length - 1, at + by))];
+        if (key === "up" || key === "down") {
+          const next = items[Math.max(0, Math.min(items.length - 1, at + (key === "up" ? -1 : 1)))];
           if (next !== undefined) selected = itemKey(next);
           note = "";
           host.requestRender();
-        };
-        if (KEYS.up.includes(data)) move(-1);
-        else if (KEYS.down.includes(data)) move(1);
-        else if (KEYS.close.includes(data)) done(undefined);
-        else if (data === "a") done({ kind: "add" });
-        else if (item === undefined) return;
-        else if (KEYS.confirm.includes(data) && item.kind === "question") done({ kind: "answer", item });
-        else if (KEYS.confirm.includes(data)) act(itemCommand(item, "toggle"));
-        else if (data === "d" && item.kind === "todo") act(itemCommand(item, "drop"));
+          return;
+        }
+        if (item === undefined) return;
+        if (key === "confirm" && item.kind === "question") done({ kind: "answer", item });
+        else if (key === "confirm") act(itemCommand(item, "toggle"));
+        else if (key === "drop" && item.kind === "todo") act(itemCommand(item, "drop"));
       },
       dispose() {
         repaintBoard = undefined;

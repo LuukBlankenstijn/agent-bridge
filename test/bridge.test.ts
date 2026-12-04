@@ -26,6 +26,7 @@ import {
 } from "../src/events.js";
 import type { BoardResponse } from "../claude-plugin/hooks/board-view.ts";
 import { isOlder } from "../src/launch.js";
+import { boardKey, type BoardKey } from "../src/omp-board.js";
 import { Store } from "../src/store.js";
 import { X509Certificate } from "node:crypto";
 import { peerRequest } from "../src/tls.js";
@@ -1011,5 +1012,28 @@ describe("conversation expiry", () => {
     assert.equal(isOlder("0.4.0", "0.4.0"), false);
     assert.equal(isOlder("0.10.0", "0.9.1"), false);
     assert.equal(isOlder("1.0.0", "0.9.9"), false);
+  });
+});
+
+describe("omp board keys", () => {
+  test("legacy and kitty keyboard encodings both move, confirm and close; releases do nothing", () => {
+    const cases: [string, BoardKey | undefined][] = [
+      ["\x1b[A", "up"],
+      ["\x1b[1;1:1B", "down"],
+      ["\x1b[1;1:3A", undefined],
+      ["\x1b", "close"],
+      ["\x1b[27u", "close"],
+      ["\x1b[27;1:1u", "close"],
+      ["\x1b[113u", "close"],
+      ["\x1b[99;5u", "close"],
+      ["\x03", "close"],
+      ["\r", "confirm"],
+      ["\x1b[13;1:3u", undefined],
+      ["\x1b[106u", "down"],
+      ["k", "up"],
+      ["\x1b[97;3u", undefined],
+      ["d", "drop"],
+    ];
+    assert.deepEqual(cases.map(([data]) => boardKey(data)), cases.map(([, key]) => key));
   });
 });
