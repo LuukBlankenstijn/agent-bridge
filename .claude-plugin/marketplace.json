@@ -1,0 +1,12 @@
+{
+  "name": "agent-bridge",
+  "description": "agent-bridge for Claude Code: the workspace board",
+  "owner": { "name": "Luuk Blankenstijn" },
+  "plugins": [
+    {
+      "name": "agent-bridge",
+      "source": "./claude-plugin",
+      "description": "Shows the agent-bridge workspace board above the prompt: todos, open questions and what each agent does"
+    }
+  ]
+}

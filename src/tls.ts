@@ -21,6 +21,8 @@ export interface PeerResponse {
   body: string;
 }
 
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export async function generateIdentity(node: string): Promise<{ cert: string; key: string }> {
@@ -93,7 +95,12 @@ export function peerRequest(
     },
     (res) => {
       const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      let size = 0;
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_RESPONSE_BYTES) req.destroy(new Error(`${endpoint.url} answered with more than ${MAX_RESPONSE_BYTES} bytes`));
+        else chunks.push(chunk);
+      });
       res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
       res.on("error", reject);
     },

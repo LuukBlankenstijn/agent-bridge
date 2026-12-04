@@ -4,6 +4,7 @@ import { homedir, hostname } from "node:os";
 import { createRequire } from "node:module";
 import { basename, join } from "node:path";
 import { generateIdentity } from "./tls.js";
+import type { UiSettings, WidgetMode } from "../claude-plugin/hooks/board-view.ts";
 
 export const VERSION: string = createRequire(import.meta.url)("../../package.json").version;
 
@@ -17,7 +18,17 @@ export interface Config {
   discover?: string[];
   renameHintHours?: number;
   mailboxDays?: number;
+  noteBatchSeconds?: number;
+  deskDigestMinutes?: number;
+  ui?: { widget?: WidgetMode; keys?: { toggle?: string; board?: string } };
   adminToken: string;
+}
+
+export function uiSettings(config: Pick<Config, "ui">): UiSettings {
+  return {
+    widget: config.ui?.widget ?? "compact",
+    keys: { toggle: config.ui?.keys?.toggle ?? "alt+w", board: config.ui?.keys?.board ?? "alt+shift+w" },
+  };
 }
 
 export const MAX_BODY_BYTES = 1024 * 1024;

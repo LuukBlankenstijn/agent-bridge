@@ -1,3 +1,5 @@
 node_modules/
 dist/
 result
+claude-plugin/.claude-plugin/types/
+claude-plugin/tsconfig.json

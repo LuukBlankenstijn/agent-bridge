@@ -592,6 +592,7 @@ export class Store {
     this.db.prepare("DELETE FROM ws_members WHERE address = ?").run(address);
     this.db.prepare("DELETE FROM ws_follows WHERE address = ?").run(address);
     this.db.prepare("DELETE FROM ws_remote WHERE agent = ?").run(id);
+    this.db.prepare("DELETE FROM ws_status WHERE address = ?").run(address);
     this.db.prepare("DELETE FROM sessions WHERE id = ? OR merged_into = ?").run(id, id);
     return unread;
   }
@@ -605,6 +606,8 @@ export class Store {
       this.db.prepare("UPDATE OR IGNORE conversations SET agent = ? WHERE agent = ?").run(into, from);
       this.db.prepare("UPDATE OR IGNORE ws_members SET address = ? WHERE address = ?").run(intoAddress, fromAddress);
       this.db.prepare("UPDATE OR IGNORE ws_follows SET address = ? WHERE address = ?").run(intoAddress, fromAddress);
+      this.db.prepare("UPDATE OR IGNORE ws_status SET address = ? WHERE address = ?").run(intoAddress, fromAddress);
+      this.db.prepare("DELETE FROM ws_status WHERE address = ?").run(fromAddress);
       this.db.prepare("UPDATE OR IGNORE ws_remote SET agent = ? WHERE agent = ?").run(into, from);
       this.db.prepare("UPDATE ws_workspaces SET desk = ? WHERE desk = ?").run(intoAddress, fromAddress);
       this.db.prepare("DELETE FROM conversations WHERE agent = ?").run(from);

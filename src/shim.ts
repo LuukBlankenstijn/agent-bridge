@@ -10,7 +10,7 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { ensureSetup, folderName, VERSION, type Config } from "./config.js";
-import { CLIENT_HEADER, readEvents, type Claim, type PushEvent } from "./events.js";
+import { CLIENT_HEADER, linkSession, readEvents, type Claim, type PushEvent } from "./events.js";
 import { connectionRefused, ensureDaemon } from "./launch.js";
 
 const SESSION_TIMEOUT_MS = 15_000;
@@ -58,6 +58,9 @@ export async function runStdioShim(name: string | undefined, dir: string): Promi
   })();
   const opened = await Promise.race([session.promise.then(() => true), sleep(SESSION_TIMEOUT_MS, false)]);
   if (!opened) throw new Error("the agent-bridge daemon did not open a session for this agent");
+  const claudeSession = process.env.CLAUDE_CODE_SESSION_ID;
+  const startedByClaude = process.env.CLAUDE_CODE_MESSAGING_SOCKET?.endsWith(`/${process.ppid}.sock`) === true;
+  if (claudeSession !== undefined && startedByClaude) await linkSession(config, client, claudeSession).catch(() => {});
 
   let mcp = await connect(config, client);
   let reconnecting: Promise<Client> | undefined;

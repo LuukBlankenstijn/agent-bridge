@@ -101,6 +101,7 @@ export class Bridge extends EventEmitter {
 
   constructor(readonly dir: string) {
     super();
+    this.setMaxListeners(0);
     const p = paths(dir);
     const config = this.config();
     this.store = new Store(p.db, config.conversationIdleHours);
@@ -321,6 +322,7 @@ export class Bridge extends EventEmitter {
               "start of that fingerprint",
       );
     }
+    this.workspaces.bump();
     if (level === "unknown") {
       this.store.forgetPeer(machine.fingerprint);
       return { fingerprint: machine.fingerprint, released: 0 };

@@ -70,7 +70,9 @@ function machine(bridge: Bridge, name: string | undefined, level: string | undef
 
 function workspace(bridge: Bridge, agent: string, args: string[]): string {
   if (args[0] === "new" && args[1] !== undefined) {
-    return `Created workspace ${bridge.workspaces.create(agent, args[1])}; ${bridge.address(agent)} is its desk.`;
+    const created = bridge.workspaces.create(agent, args[1]);
+    bridge.emit("desk", { agent, workspace: created });
+    return `Created workspace ${created}; ${bridge.address(agent)} is its desk.`;
   }
   if (args[1] === "desk" && args[2] !== undefined) {
     bridge.workspaces.setDesk(args[0], args[2]);
@@ -138,7 +140,7 @@ export async function runCommand(bridge: Bridge, agent: string, text: string): P
         const [id, ...words] = args;
         if (id === undefined || words.length === 0) return `Usage: /bridge ${SUBCOMMANDS.answer.usage}`;
         const answered = await bridge.workspaces.answerAsUser(agent, id, text.trim().split(/\s+/).slice(2).join(" "));
-        return `Answered question ${id} in ${answered.workspace}.`;
+        return `Answered question ${id.split("@")[0]} in ${answered.workspace}.`;
       }
       case "todo": {
         if (args.length < 2) return `Usage: /bridge ${SUBCOMMANDS.todo.usage}`;

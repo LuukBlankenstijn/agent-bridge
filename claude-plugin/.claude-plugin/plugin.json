@@ -1,0 +1,11 @@
+{
+  "name": "agent-bridge",
+  "version": "0.7.0",
+  "description": "Shows the agent-bridge workspace board above the prompt: todos, open questions and what each agent does",
+  "author": { "name": "Luuk Blankenstijn" },
+  "homepage": "https://github.com/LuukBlankenstijn/agent-bridge",
+  "repository": "https://github.com/LuukBlankenstijn/agent-bridge",
+  "license": "MIT",
+  "keywords": ["agents", "mcp", "messaging", "workspace"],
+  "engines": { "claude-code": ">=2.1.323" }
+}

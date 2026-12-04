@@ -56,11 +56,14 @@ export default {
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: ["session.inbox.enqueued"], signal: controller.signal })) {
         if (event.location?.directory !== directory || !event.data?.sessionID) continue;
-        if (sessionID !== event.data.sessionID) {
+        const id = event.data.sessionID;
+        if (sessionID !== id) {
           const first = sessionID === undefined;
-          sessionID = event.data.sessionID;
-          await ctx.session.instructions.entry.put({ sessionID, key: "agent-bridge", value: TRUST_GUIDE }).catch(() => {});
-          if (first) await linkSession(await ensureSetup(dir), client, sessionID).catch(() => {});
+          sessionID = id;
+          await ctx.session.instructions.entry.put({ sessionID: id, key: "agent-bridge", value: TRUST_GUIDE }).catch(() => {});
+          await ensureSetup(dir)
+            .then((config) => linkSession(config, client, id, !first))
+            .catch(() => {});
         }
         for (const pending of waiting.splice(0)) await deliver(pending);
       }

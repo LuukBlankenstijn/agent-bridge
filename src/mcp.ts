@@ -7,21 +7,23 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { type Bridge, type RequestEvent, type UndeliveredEvent } from "./bridge.js";
 import { completeCommand, runCommand } from "./commands.js";
-import { assertName, VERSION } from "./config.js";
+import { assertName, uiSettings, VERSION } from "./config.js";
 import { discover, expandTargets, localRanges, tailscalePeers } from "./discovery.js";
 import {
   CLIENT_HEADER,
+  DESK_GUIDE,
   FOLDER_HEADER,
   NAME_HEADER,
   neutraliseTags,
   RESUME_HEADER,
+  SESSION_HEADER,
   TRUST_GUIDE,
   type PushEvent,
   type Trust,
 } from "./events.js";
 import type { IdentityEvent, Live } from "./sessions.js";
 import { nodeOf, type Message } from "./store.js";
-import { MODES, POST_KINDS, type JoinRequest, type WorkspaceWake } from "./workspace.js";
+import { MODES, POST_KINDS, type JoinRequest, type Post, type WorkspaceWake } from "./workspace.js";
 
 function trustOf(bridge: Bridge, m: Message): Trust {
   if (!bridge.isRemote(m)) return "local";
@@ -35,6 +37,7 @@ const TRUST_HINT: Record<Trust, string> = {
 };
 
 const PUSH_BODY_LIMIT = 4000;
+const BOARD_WAIT_MS = 25_000;
 
 function prompt(text: string) {
   return { messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };
@@ -133,19 +136,32 @@ const attachmentPaths = z
   .describe("Absolute paths of files to attach. Files are sent next to the message, not inside the body.");
 
 export function workspaceEvent(bridge: Bridge, wake: WorkspaceWake): PushEvent {
+  const header = (p: Post) => `[${p.id}] ${p.author} trust=${bridge.workspaces.trust(wake.host, p.author)} ${p.kind}`;
   const lines = wake.posts.map((p) => {
-    const parts = [`[${p.id}] ${p.author} trust=${bridge.workspaces.trust(wake.host, p.author)} ${p.kind}`];
+    const parts = [header(p)];
     if (p.to.length > 0) parts.push(`to ${p.to.join(", ")}`);
     if (p.replyTo) parts.push(`reply to ${p.replyTo}`);
     if (p.source) parts.push(`source=${p.source}${p.reliesOn ? ` relies_on=${p.reliesOn}` : ""}`);
     const body = p.body.length > PUSH_BODY_LIMIT ? `${p.body.slice(0, PUSH_BODY_LIMIT)} [truncated; workspace_read]` : p.body;
-    return `${parts.join(" ")}: ${body}`;
+    const details = p.details === null ? "" : `\nDetails: ${JSON.stringify(p.details)}`;
+    return `${parts.join(" ")}: ${`${body}${details}`.replace(/\n/g, "\n    ")}`;
   });
+  if (wake.digested.length > 0) {
+    lines.push("Digest of posts that did not need you right away, first line of each:");
+    for (const p of wake.digested) lines.push(`${header(p)}: ${p.body}`);
+  }
   if (wake.more > 0) lines.push(`(${wake.more} more unread workspace post(s); workspace_read)`);
   if (wake.skipped) lines.push("(Some wake-ups were skipped because the workspace was very busy; read it to catch up.)");
   return {
     content: neutraliseTags(lines.join("\n")),
     meta: { bridge: "agent-bridge", kind: "workspace", workspace: `${wake.workspace}@${wake.host}` },
+  };
+}
+
+export function deskEvent(workspace: string): PushEvent {
+  return {
+    content: neutraliseTags(`You are now the desk of workspace ${workspace}. ${DESK_GUIDE}`),
+    meta: { bridge: "agent-bridge", kind: "desk", workspace },
   };
 }
 
@@ -165,6 +181,7 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
     };
   };
   const name = bridge.store.session(agent)?.name ?? agent;
+  const desks = bridge.workspaces.deskOf(agent);
   const server = new McpServer(
     { name: "agent-bridge", version: VERSION },
     {
@@ -175,7 +192,8 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
         `${TRUST_GUIDE} ` +
         "Messages you send to other machines leave right away. A conversation another machine starts with you is " +
         "held until the user accepts it with the agent-bridge command (/bridge accept); only the user can run it. " +
-        "Tell the user the thread id when that happens.",
+        "Tell the user the thread id when that happens." +
+        (desks.length === 0 ? "" : ` For workspace ${desks.join(" and ")}: ${DESK_GUIDE}`),
     },
   );
 
@@ -203,7 +221,9 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
   server.registerTool(
     "reply",
     {
-      description: "Reply to a message in your mailbox. The reply goes to the other side of that message, in the same thread.",
+      description:
+        "Reply to a message in your mailbox. The reply goes to the other side of that message, in the same thread, and " +
+        "marks the message read, so it needs no ack.",
       inputSchema: { id: z.string(), body: z.string(), attachments: attachmentPaths },
     },
     async ({ id, body, attachments }) => {
@@ -213,7 +233,9 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
       }
       const to = original.to === address ? original.from : original.to;
       const subject = (original.subject.startsWith("Re: ") ? original.subject : `Re: ${original.subject}`).slice(0, 1000);
-      return result(await bridge.send(agent, { to, subject, body, attachments: attachments ?? [], inReplyTo: id }));
+      const sent = await bridge.send(agent, { to, subject, body, attachments: attachments ?? [], inReplyTo: id });
+      if (original.to === address) bridge.ack(agent, [id]);
+      return result(sent);
     },
   );
 
@@ -255,7 +277,7 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
   server.registerTool(
     "ack",
     {
-      description: "Mark received messages as read. The sender sees the read state.",
+      description: "Mark received messages as read. The sender sees the read state. Messages you reply to are marked read already.",
       inputSchema: { ids: z.array(z.string()).min(1) },
     },
     async ({ ids }) => result({ marked: bridge.ack(agent, ids) }),
@@ -417,10 +439,12 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
   server.registerTool(
     "workspace_create",
     {
-      description: "Create a shared workspace on this machine. You become its desk (you get the user questions) and follow all posts.",
+      description:
+        "Create a shared workspace on this machine. You become its desk: you get the user questions, keep the user's " +
+        "board current and get other posts as a digest. The result carries the desk guide.",
       inputSchema: { name: z.string() },
     },
-    async ({ name }) => result({ workspace: bridge.workspaces.create(agent, name) }),
+    async ({ name }) => result({ workspace: bridge.workspaces.create(agent, name), desk: DESK_GUIDE }),
   );
 
   server.registerTool(
@@ -448,29 +472,44 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
     {
       description:
         "Post in a workspace. kind note (default; wakes only agents following all posts or this thread), request (wakes " +
-        "the agents in to), question (a question for the user; wakes the desk), answer (reply_to a question; source user " +
-        "if the user answered, desk if you answered from earlier posts, with relies_on). reply_to puts it in a thread.",
+        "the agents in to), question (for the user; wakes the desk; needs details.context), answer (reply_to a " +
+        "question; source user if the user answered, desk if you answered from earlier posts, with relies_on), status " +
+        "(what you are doing now: replaces your previous status on the user's board, wakes nobody; the desk's status " +
+        "is the board's overview). reply_to puts it in a thread.",
       inputSchema: {
         workspace: workspaceRef,
         body: z.string(),
-        kind: z.enum(POST_KINDS).optional(),
+        kind: z.enum([...POST_KINDS, "status"]).optional(),
         to: z.array(z.string()).optional().describe('Agents to wake: "agent" (your machine) or "machine/agent"'),
         reply_to: z.string().optional(),
         source: z.enum(["user", "desk"]).optional(),
         relies_on: z.string().optional(),
+        details: z
+          .object({
+            context: z.string().describe("What is going on and why it matters, so the user can answer without reading the workspace"),
+            options: z.array(z.string()).optional().describe("The choices, each with its consequence"),
+            recommendation: z.string().optional(),
+          })
+          .optional()
+          .describe("Required for a question"),
       },
     },
-    async ({ workspace, body, kind, to, reply_to, source, relies_on }) =>
-      result(
-        await bridge.workspaces.publish(agent, workspace, {
-          kind: kind ?? "note",
-          body,
-          to,
-          replyTo: reply_to,
-          source,
-          reliesOn: relies_on,
-        }),
-      ),
+    async ({ workspace, body, kind, to, reply_to, source, relies_on, details }) => {
+      if (kind === "status") {
+        await bridge.workspaces.setStatus(agent, workspace, body);
+        return result({ status: "set" });
+      }
+      const post = await bridge.workspaces.publish(agent, workspace, {
+        kind: kind ?? "note",
+        body,
+        to,
+        replyTo: reply_to,
+        source,
+        reliesOn: relies_on,
+        details,
+      });
+      return result({ id: post.id });
+    },
   );
 
   server.registerTool(
@@ -515,7 +554,9 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
   server.registerTool(
     "workspace_mode",
     {
-      description: 'How a workspace wakes you: "all" (every post, batched) or "mentions" (requests to you, threads you follow, answers to you).',
+      description:
+        'How a workspace wakes you: "all" (every post, batched), "mentions" (requests to you, threads you follow, ' +
+        'answers to you) or "digest" (mentions right away, every other post together every few minutes as one line each).',
       inputSchema: { workspace: workspaceRef, mode: z.enum(MODES) },
     },
     async ({ workspace, mode }) => {
@@ -578,6 +619,9 @@ function streamEvents(bridge: Bridge, live: Live, resumed: boolean, req: Incomin
   const onJoin = (join: JoinRequest) => {
     if (join.desk === address()) push(joinEvent(join));
   };
+  const onDesk = (event: { agent: string; workspace: string }) => {
+    if (event.agent === live.id) push(deskEvent(event.workspace));
+  };
   const onIdentity = (event: IdentityEvent) => {
     if (event.client !== live.client) return;
     push(identityEvent(bridge, event));
@@ -594,6 +638,7 @@ function streamEvents(bridge: Bridge, live: Live, resumed: boolean, req: Incomin
     offline: onOffline,
     workspace: onWorkspace,
     "workspace-join": onJoin,
+    desk: onDesk,
     identity: onIdentity,
   } as const;
   for (const [event, listener] of Object.entries(listeners)) bridge.on(event, listener);
@@ -608,6 +653,31 @@ function streamEvents(bridge: Bridge, live: Live, resumed: boolean, req: Incomin
 function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
   return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+async function serveBoard(bridge: Bridge, agent: string, since: number | undefined, res: ServerResponse) {
+  if (since === bridge.workspaces.revision) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const done = () => {
+      clearTimeout(timer);
+      bridge.off("board", done);
+      res.off("close", done);
+      resolve();
+    };
+    const timer = setTimeout(done, BOARD_WAIT_MS);
+    bridge.on("board", done);
+    res.on("close", done);
+    await promise;
+  }
+  if (res.writableEnded || res.destroyed) return;
+  const revision = bridge.workspaces.revision;
+  const body = {
+    revision,
+    ui: uiSettings(bridge.config()),
+    agent: { id: agent, name: bridge.store.session(agent)?.name ?? agent, address: bridge.address(agent) },
+    workspaces: await bridge.workspaces.boards(agent),
+  };
+  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 }
 
 export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
@@ -628,6 +698,26 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
         bridge.emit("shutdown");
         return;
       }
+      const clientSession = header(req, SESSION_HEADER);
+      if (clientSession !== undefined) {
+        const agent = bridge.sessions.byClientSession(clientSession);
+        if (agent === undefined) {
+          res.writeHead(409).end("no agent-bridge agent belongs to this session yet\n");
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/board") {
+          const since = url.searchParams.get("since");
+          await serveBoard(bridge, agent, since === null ? undefined : Number(since), res);
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/command") {
+          const { text } = z.object({ text: z.string() }).parse(await readJson(req));
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ text: await runCommand(bridge, agent, text) }));
+          return;
+        }
+        res.writeHead(404).end();
+        return;
+      }
       const client = header(req, CLIENT_HEADER);
       if (client === undefined) throw new Error("this agent session runs an older agent-bridge; restart the session");
       if (req.method === "GET" && url.pathname === "/events") {
@@ -639,8 +729,9 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
         return;
       }
       if (req.method === "POST" && url.pathname === "/link") {
-        const { session } = z.object({ session: z.string().min(1).max(200) }).parse(await readJson(req));
-        bridge.sessions.link(client, session);
+        const { session, alias } = z.object({ session: z.string().min(1).max(200), alias: z.boolean().optional() }).parse(await readJson(req));
+        if (alias === true) bridge.sessions.alias(client, session);
+        else bridge.sessions.link(client, session);
         res.writeHead(200).end();
         return;
       }
@@ -653,6 +744,11 @@ export function startMcpHttp(bridge: Bridge, port: number): Promise<Server> {
       if (req.method === "POST" && url.pathname === "/command") {
         const { text } = z.object({ text: z.string() }).parse(await readJson(req));
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ text: await runCommand(bridge, agent, text) }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/board") {
+        const since = url.searchParams.get("since");
+        await serveBoard(bridge, agent, since === null ? undefined : Number(since), res);
         return;
       }
       if (req.method === "GET" && url.pathname === "/complete") {

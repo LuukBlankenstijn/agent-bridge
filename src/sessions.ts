@@ -33,6 +33,7 @@ export interface IdentityEvent {
 export class Sessions {
   private readonly live = new Map<string, Live>();
   private readonly links = new Map<string, string>();
+  private readonly aliases = new Map<string, string>();
   private readonly hinted = new Map<string, number>();
 
   constructor(private readonly bridge: Bridge) {}
@@ -68,6 +69,7 @@ export class Sessions {
     if (live.streams > 0) return;
     this.live.delete(live.client);
     this.links.delete(live.client);
+    for (const [clientSession, client] of this.aliases) if (client === live.client) this.aliases.delete(clientSession);
     this.store.touchSession(live.id);
   }
 
@@ -90,6 +92,17 @@ export class Sessions {
       .map((live) => this.store.session(live.id))
       .filter((session) => session !== undefined)
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  alias(client: string, clientSession: string): void {
+    this.aliases.set(clientSession, client);
+  }
+
+  byClientSession(clientSession: string): string | undefined {
+    const stored = this.store.sessionByClient(clientSession);
+    if (stored !== undefined) return this.resolve(stored.id);
+    const client = this.aliases.get(clientSession);
+    return client === undefined ? undefined : this.live.get(client)?.id;
   }
 
   link(client: string, clientSession: string): IdentityEvent | undefined {
@@ -121,6 +134,7 @@ export class Sessions {
     this.store.touchSession(target.id);
     const event: IdentityEvent = { client: live.client, id: target.id, name: this.store.session(target.id)!.name, previous };
     this.bridge.emit("identity", event);
+    this.bridge.workspaces.bump();
     return event;
   }
 
@@ -131,6 +145,7 @@ export class Sessions {
     if (name !== id && this.store.session(name) !== undefined) throw new Error(`"${name}" is the id of another agent`);
     this.store.rename(id, name, true);
     this.hinted.delete(id);
+    this.bridge.workspaces.bump();
   }
 
   resolve(nameOrId: string): string | undefined {
@@ -169,6 +184,7 @@ export class Sessions {
       }
     }
     if (receipts) this.bridge.emit("queued");
+    this.bridge.workspaces.bump();
   }
 
   private startingName(claim: Claim, id: string): string {

@@ -7,7 +7,8 @@
     "outDir": "dist",
     "rootDir": ".",
     "types": ["node"],
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "rewriteRelativeImportExtensions": true
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "claude-plugin/hooks/board-view.ts"]
 }

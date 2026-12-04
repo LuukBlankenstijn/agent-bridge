@@ -39,7 +39,7 @@
           installPhase = ''
             runHook preInstall
             mkdir -p $out/lib/agent-bridge
-            cp -r package.json dist node_modules $out/lib/agent-bridge/
+            cp -r package.json dist node_modules opencode $out/lib/agent-bridge/
             makeWrapper ${pkgs.nodejs}/bin/node $out/bin/agent-bridge \
               --add-flags $out/lib/agent-bridge/dist/src/bin.js
             runHook postInstall

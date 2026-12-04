@@ -1,6 +1,6 @@
 {
   "name": "@luukblankenstijn/agent-bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Peer-to-peer mailbox for AI agents, exposed as an MCP server",
   "type": "module",
   "license": "MIT",
@@ -14,10 +14,13 @@
   },
   "exports": {
     "./server": "./dist/src/opencode-plugin.js",
+    "./tui": "./opencode/tui.tsx",
     "./omp": "./dist/src/omp-extension.js"
   },
   "files": [
-    "dist/src"
+    "dist/src",
+    "dist/claude-plugin",
+    "opencode"
   ],
   "engines": {
     "node": ">=22.13"

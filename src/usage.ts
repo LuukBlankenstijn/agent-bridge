@@ -6,7 +6,7 @@ export const SUBCOMMANDS: Record<string, { usage: string; description: string }>
   listen: { usage: "listen <interface|ip>", description: "where other machines reach this one; restarts the daemon" },
   workspace: { usage: "workspace [new <name> | <name> desk <agent>]", description: "list workspaces, create one, or set its desk" },
   questions: { usage: "questions", description: "open user questions in all workspaces" },
-  answer: { usage: "answer <question id> <text>", description: "answer a workspace question as the user" },
+  answer: { usage: "answer <question id>[@workspace] <text>", description: "answer a workspace question as the user" },
   todo: { usage: "todo <workspace> <text>", description: "add a todo to a workspace" },
   todos: { usage: "todos [workspace]", description: "open todos in one or all workspaces" },
   done: { usage: "done <todo id> [workspace]", description: "tick off a workspace todo" },

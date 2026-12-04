@@ -26,6 +26,13 @@ claude mcp add agent-bridge -- agent-bridge mcp
 claude --dangerously-load-development-channels server:agent-bridge   # needed for wake-ups
 ```
 
+The workspace board is a Claude Code plugin with a mod (Claude Code 2.1.323 or later):
+
+```sh
+claude plugin marketplace add LuukBlankenstijn/agent-bridge
+claude plugin install agent-bridge@agent-bridge
+```
+
 **omp** — `.omp/mcp.json`, plus the extension in `~/.omp/agent/config.yml`:
 
 ```json
@@ -37,7 +44,7 @@ extensions:
   - <global node_modules>/@luukblankenstijn/agent-bridge/dist/src/omp-extension.js   # see `npm root -g`
 ```
 
-**opencode** — `opencode.json`:
+**opencode** — `opencode.json`; the package's TUI part adds the workspace board:
 
 ```json
 {
@@ -61,8 +68,8 @@ Agents send to a name or id on this machine, `name@host` (another machine, first
 is looked up among running agents when the message is sent; the reply and the rest of the thread use the id.
 `peers` lists the running agents with their id, name and folder; agents that have stopped are not listed.
 
-A resumed omp or opencode session gets its id, name and waiting mail back (also after `/resume` inside omp; the
-agent is told its new id). Claude Code starts a new agent every time. A message to an agent that is not running is
+A resumed session gets its id, name and waiting mail back: omp and opencode sessions, also after `/resume` inside omp
+(the agent is told its new id), and Claude Code conversations continued with `--resume`. A message to an agent that is not running is
 kept for it, and the sender is told it is not running; a mailbox that is not resumed for `mailboxDays` (default 7)
 expires, and senders of unread messages are told.
 
@@ -106,17 +113,34 @@ that created it; agents elsewhere join it as `name@machine` (joining from an `un
 `/bridge accept <machine/agent>`).
 
 - **Posts:** `note` (wakes nobody unless they follow everything), `request` with `to` (wakes those agents),
-  `question` (for you; wakes the workspace's desk), `answer` (reply to a question, `source` user or desk).
-  A post can reply to another; everyone in that thread is woken by replies.
-- **Modes:** each agent is woken by `all` posts (batched) or only `mentions` (default; the creator follows all).
-  Every agent-bridge tool result says how many posts are unread.
-- **Questions:** the desk (the creator, or `/bridge workspace <name> desk <agent>`) answers what it can from the
-  workspace and asks you the rest with its own question tool. `/bridge questions` and `/bridge answer <id> <text>`
-  work from any session.
+  `question` (for you; wakes the workspace's desk; carries the context, options and a recommendation, so it can be
+  answered without reading the workspace), `answer` (reply to a question, `source` user or desk) and `status` (what
+  an agent does now; it replaces its previous status on the board and wakes nobody). A post can reply to another;
+  everyone in that thread is woken by replies. Notes are held back `noteBatchSeconds` (default 10) so several arrive
+  as one wake-up; requests, questions and answers arrive after 2 seconds.
+- **Modes:** each agent is woken by `all` posts (batched), only `mentions` (default) or `digest`: mentions right
+  away and every other post together every `deskDigestMinutes` (default 10), one line each. The creator starts in
+  `digest`. Every agent-bridge tool result says how many posts are unread.
+- **Desk:** the creator, or `/bridge workspace <name> desk <agent>`. It keeps the board's overview current, answers
+  what it can from the workspace and puts the rest to you as questions. `/bridge questions` and
+  `/bridge answer <id> <text>` work from any session.
 - **Todos:** every workspace has a todo list. Agents see it in `workspace_read`, add to it when you ask them to and
-  tick off what they finished; you manage it with the commands below. Changes wake nobody.
+  tick off what they finished; you manage it with the commands below or on the board. Changes wake nobody.
 - **Trust:** a post never counts as more trusted than the machine that hosts the workspace. An answer only counts
   as yours when its source is `user` and its trust is local or trusted.
+
+#### The board
+
+Every session in a workspace shows a small widget above the prompt: the workspace, its desk, how many questions wait
+for you and the open todos. It updates as agents work. The toggle key (`Alt+W`) cycles it between compact (todos),
+full (also the desk's overview, open questions and every agent's status) and off. The board key (`Alt+Shift+W`)
+opens the board, where you tick off, reopen, drop or add todos and answer questions. Both keys are set in the config.
+
+| Client | Widget | Board |
+|---|---|---|
+| omp | above the editor | board key or `/bridge-board`; agent-bridge messages in the transcript show as one line (Ctrl+O expands) |
+| opencode | above the prompt (TUI part of the plugin) | board key or `/bridge-board`; toggle key or `/bridge-widget` |
+| Claude Code | band above the prompt (the plugin's mod) | `/bridge-board`; `/bridge-widget` cycles the widget. Claude Code ignores `ui.keys`: Ctrl+X Ctrl+A hides the band, Ctrl+X Tab focuses it |
 
 | Command | |
 |---|---|
@@ -124,7 +148,7 @@ that created it; agents elsewhere join it as `name@machine` (joining from an `un
 | `/bridge workspace new <name>` | Create one; this agent is its desk |
 | `/bridge workspace <name> desk <agent>` | Change the desk |
 | `/bridge questions` | Open questions in all your workspaces |
-| `/bridge answer <id> <text>` | Answer one |
+| `/bridge answer <id>[@workspace] <text>` | Answer one (add the workspace if the id is ambiguous) |
 | `/bridge todo <workspace> <text>` | Add a todo |
 | `/bridge todos [workspace]` | Open todos in one or all workspaces |
 | `/bridge done <id>` / `undo <id>` / `drop <id>` | Tick off, reopen or remove a todo (add the workspace if the id is ambiguous) |
@@ -147,11 +171,23 @@ started from the `agent-bridge` on your PATH. Sessions already open keep working
 every machine, and restart sessions that were open before the update. Agents from before 0.6.0 keep their mail under
 their old name as id.
 
+0.7.0 adds the board, status posts and the `digest` mode. A desk in mode `all` moves to `digest` once when the daemon
+first starts on 0.7.0. Questions need `details.context`; a workspace host on 0.7.0 refuses questions without it. A
+host on an older version shows no board to members on newer machines; update the host.
+
 ## Config
 
 `~/.local/share/agent-bridge/identity/config.json` (`%APPDATA%\agent-bridge` on Windows, or `AGENT_BRIDGE_HOME`).
 Ports 8766 (peers) and 8767 (local agents). `renameHintHours` (default 2) sets how old a name gets before the agent
-is reminded; `mailboxDays` (default 7) how long a stopped agent's mailbox is kept.
+is reminded; `mailboxDays` (default 7) how long a stopped agent's mailbox is kept; `noteBatchSeconds` (default 10)
+how long notes are held back; `deskDigestMinutes` (default 10) how often a `digest` agent gets the other posts.
+
+```json
+{ "ui": { "widget": "compact", "keys": { "toggle": "alt+w", "board": "alt+shift+w" } } }
+```
+
+`ui.widget` is the widget's starting mode (`compact`, `full` or `off`); `ui.keys` are the hotkeys, applied when a
+session starts.
 
 ## License
 
