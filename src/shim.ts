@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -30,10 +31,21 @@ async function connect(config: Config, client: string): Promise<Client> {
   return mcp;
 }
 
+function owningClient(): string {
+  const owner = process.env.PI_TERMINAL_OWNER_PID;
+  if (owner === undefined) return String(process.ppid);
+  try {
+    const parent = execFileSync("ps", ["-o", "args=", "-p", String(process.ppid)], { encoding: "utf8" });
+    return parent.includes("__omp_worker_daemon") ? owner : String(process.ppid);
+  } catch {
+    return String(process.ppid);
+  }
+}
+
 export async function runStdioShim(name: string | undefined, dir: string): Promise<void> {
   process.stdin.on("end", () => process.exit(0));
   const config = await ensureSetup(dir);
-  const client = String(process.ppid);
+  const client = owningClient();
   const claim: Claim = { folder: folderName(), ...(name === undefined ? {} : { name }) };
   let session = Promise.withResolvers<void>();
   let deliver: ((event: PushEvent) => Promise<void>) | undefined;

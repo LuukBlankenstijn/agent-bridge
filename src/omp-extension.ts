@@ -1,15 +1,17 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  boardItems,
   boardLines,
   itemCommand,
   nextWidgetMode,
+  type BoardItem,
   type BoardResponse,
+  widgetMode,
   type WidgetMode,
 } from "../claude-plugin/hooks/board-view.ts";
 import { dataDir, ensureSetup, loadConfig, uiSettings, type Config } from "./config.js";
 import { boardCommand, completeCommand, linkSession, pushEvent, readBoard, renderEvent, sendCommand } from "./events.js";
 import { ensureDaemon } from "./launch.js";
+import { boardPage, itemKey, PAGE_HINT, paint, type PageTheme } from "./omp-board.js";
 import { USAGE } from "./usage.js";
 
 interface McpNotification {
@@ -26,11 +28,22 @@ interface Rows {
   render(width: number): readonly string[];
 }
 
+interface OverlayHost {
+  requestRender(): void;
+  size(): { columns: number; rows: number };
+}
+
+type BoardAction = { kind: "answer"; item: BoardItem } | { kind: "add" } | undefined;
+
 interface UiContext {
   select(title: string, options: (string | { label: string; description?: string })[]): Promise<string | undefined>;
   input(title: string, placeholder?: string): Promise<string | undefined>;
   notify(message: string, type?: "info" | "warning" | "error"): void;
   setWidget(key: string, content: ((ui: unknown, theme: Theme) => Rows) | undefined, options?: { placement?: "aboveEditor" }): void;
+  custom<T>(
+    factory: (host: OverlayHost, theme: PageTheme, keys: unknown, done: (result: T) => void) => Rows & { handleInput(data: string): void },
+    options: { overlay: true },
+  ): Promise<T>;
 }
 
 interface SessionContext {
@@ -74,6 +87,12 @@ const client = String(process.pid);
 const EVENT_TYPE = "agent-bridge-event";
 const WIDGET = "agent-bridge";
 const RETRY_MS = 3_000;
+const KEYS = {
+  up: ["\x1b[A", "\x1bOA", "k"],
+  down: ["\x1b[B", "\x1bOB", "j"],
+  confirm: ["\r", "\n", " ", "\x1b[13u"],
+  close: ["\x1b", "\x1b[27u", "q"],
+};
 
 async function daemon(): Promise<Config> {
   const dir = dataDir();
@@ -99,12 +118,13 @@ function eventSummary(content: string): string {
 
 export default function agentBridge(pi: OmpExtensionApi): void {
   const ui = startingUi();
-  let mode: WidgetMode = ui.widget;
+  let chosen: WidgetMode | undefined;
   let main: SessionContext | undefined;
   let board: BoardResponse | undefined;
   let session: string | undefined;
   let loop: AbortController | undefined;
   let sub = false;
+  let repaintBoard: (() => void) | undefined;
   const early: string[] = [];
   const deliver = (content: string) =>
     pi.sendMessage({ customType: EVENT_TYPE, content, display: true }, { deliverAs: "aside" });
@@ -112,6 +132,7 @@ export default function agentBridge(pi: OmpExtensionApi): void {
   const drawWidget = () => {
     if (main === undefined || !main.hasUI) return;
     const shown = board;
+    const mode = shown === undefined ? "off" : widgetMode(shown, chosen);
     main.ui.setWidget(
       WIDGET,
       shown === undefined || shown.workspaces.length === 0 || mode === "off"
@@ -131,6 +152,7 @@ export default function agentBridge(pi: OmpExtensionApi): void {
         board = await readBoard(await ensureSetup(dataDir()), id, since, signal);
         since = board.revision;
         drawWidget();
+        repaintBoard?.();
       } catch {
         if (signal.aborted) return;
         await sleep(RETRY_MS);
@@ -175,49 +197,101 @@ export default function agentBridge(pi: OmpExtensionApi): void {
     return { render: (width) => [theme.fg("muted", summary.length > width ? `${summary.slice(0, width - 1)}…` : summary)] };
   });
 
-  const command = async (ctx: SessionContext, id: string, text: string) => {
-    const result = await daemon()
+  const run = (id: string, text: string) =>
+    daemon()
       .then((config) => boardCommand(config, id, text))
       .catch((error: unknown) => `agent-bridge failed: ${error}`);
-    ctx.ui.notify(result);
+
+  const boardView = (id: string) => (host: OverlayHost, theme: PageTheme, _keys: unknown, done: (action: BoardAction) => void) => {
+    let selected: string | undefined;
+    let note = "";
+    let top = 0;
+    const current = () => boardPage(board?.workspaces ?? [], host.size().columns - 2);
+    const index = (items: BoardItem[]) => Math.max(0, items.findIndex((item) => itemKey(item) === selected));
+    const act = (text: string) => {
+      note = "…";
+      host.requestRender();
+      void run(id, text).then((result) => {
+        note = result;
+        host.requestRender();
+      });
+    };
+    repaintBoard = () => host.requestRender();
+    return {
+      render(width: number): readonly string[] {
+        const { lines, items } = current();
+        const at = index(items);
+        selected = items[at] === undefined ? undefined : itemKey(items[at]);
+        const height = Math.max(8, host.size().rows - 4);
+        const body = height - 4;
+        const line = lines.findIndex((l) => l.item === at);
+        if (line !== -1 && line < top) top = line;
+        if (line !== -1 && line >= top + body) top = line - body + 1;
+        top = Math.max(0, Math.min(top, lines.length - body));
+        const shown = paint(lines.slice(top, top + body), items.length === 0 ? -1 : at, theme);
+        const rule = (label: string) => theme.fg("border", `── ${label} ${"─".repeat(Math.max(0, width - label.length - 4))}`.slice(0, width));
+        return [
+          rule("agent-bridge board"),
+          ...shown,
+          ...Array.from({ length: body - shown.length }, () => ""),
+          theme.fg("muted", ` ${note === "" ? PAGE_HINT : note}`.slice(0, width)),
+          rule(lines.length > body ? `${top + 1}-${Math.min(lines.length, top + body)} of ${lines.length}` : ""),
+        ];
+      },
+      handleInput(data: string) {
+        const { items } = current();
+        const at = index(items);
+        const item = items[at];
+        const move = (by: number) => {
+          const next = items[Math.max(0, Math.min(items.length - 1, at + by))];
+          if (next !== undefined) selected = itemKey(next);
+          note = "";
+          host.requestRender();
+        };
+        if (KEYS.up.includes(data)) move(-1);
+        else if (KEYS.down.includes(data)) move(1);
+        else if (KEYS.close.includes(data)) done(undefined);
+        else if (data === "a") done({ kind: "add" });
+        else if (item === undefined) return;
+        else if (KEYS.confirm.includes(data) && item.kind === "question") done({ kind: "answer", item });
+        else if (KEYS.confirm.includes(data)) act(itemCommand(item, "toggle"));
+        else if (data === "d" && item.kind === "todo") act(itemCommand(item, "drop"));
+      },
+      dispose() {
+        repaintBoard = undefined;
+      },
+    };
   };
 
   const openBoard = async (ctx: SessionContext) => {
     const id = session;
     if (id === undefined || !ctx.hasUI) return;
-    const ADD = "+ Add a todo";
-    while (true) {
-      const current = await daemon()
+    if (board === undefined) {
+      const fetched = await daemon()
         .then((config) => readBoard(config, id, undefined))
-        .catch(() => undefined);
-      if (current === undefined || current.workspaces.length === 0) {
-        ctx.ui.notify("This agent is in no workspace.", "warning");
+        .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+      if (typeof fetched === "string") {
+        ctx.ui.notify(fetched, "warning");
         return;
       }
-      const items = boardItems(current.workspaces);
-      const labels = items.map((item, i) => `${i + 1}. ${item.kind === "question" ? "?" : item.done ? "☑" : "☐"} ${item.label}`);
-      const choice = await ctx.ui.select("Workspace board", [
-        ...labels.map((label, i) => ({ label, description: items[i].detail })),
-        ADD,
-      ]);
-      if (choice === undefined) return;
-      if (choice === ADD) {
-        const workspaces = current.workspaces.map((b) => b.workspace);
-        const workspace = workspaces.length === 1 ? workspaces[0] : await ctx.ui.select("Add the todo to", workspaces);
-        const text = workspace === undefined ? undefined : await ctx.ui.input(`New todo in ${workspace}`);
-        if (text) await command(ctx, id, `todo ${workspace} ${text}`);
+      board = fetched;
+    }
+    if (board.workspaces.length === 0) {
+      ctx.ui.notify("This agent is in no workspace.", "warning");
+      return;
+    }
+    while (true) {
+      const action = await ctx.ui.custom(boardView(id), { overlay: true });
+      if (action === undefined) return;
+      if (action.kind === "answer") {
+        const answer = await ctx.ui.input(action.item.label, "your answer");
+        if (answer) ctx.ui.notify(await run(id, itemCommand(action.item, "answer", answer)));
         continue;
       }
-      const item = items[labels.indexOf(choice)];
-      if (item.kind === "question") {
-        const answer = await ctx.ui.input(item.label, "your answer");
-        if (answer) await command(ctx, id, itemCommand(item, "answer", answer));
-        continue;
-      }
-      const toggle = item.done ? "Reopen" : "Mark done";
-      const action = await ctx.ui.select(item.label, [toggle, "Drop", "Back"]);
-      if (action === toggle) await command(ctx, id, itemCommand(item, "toggle"));
-      if (action === "Drop") await command(ctx, id, itemCommand(item, "drop"));
+      const workspaces = board?.workspaces.map((b) => b.workspace) ?? [];
+      const workspace = workspaces.length === 1 ? workspaces[0] : await ctx.ui.select("Add the todo to", workspaces);
+      const text = workspace === undefined ? undefined : await ctx.ui.input(`New todo in ${workspace}`);
+      if (text) ctx.ui.notify(await run(id, `todo ${workspace} ${text}`));
     }
   };
   const showBoard = (ctx: SessionContext) =>
@@ -226,7 +300,7 @@ export default function agentBridge(pi: OmpExtensionApi): void {
   pi.registerShortcut(ui.keys.toggle, {
     description: "agent-bridge: cycle the workspace widget (compact, full, off)",
     handler: () => {
-      mode = nextWidgetMode(mode);
+      chosen = nextWidgetMode(board === undefined ? ui.widget : widgetMode(board, chosen));
       drawWidget();
     },
   });

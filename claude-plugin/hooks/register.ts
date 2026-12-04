@@ -1,5 +1,15 @@
 import type { EngineInterface, Register } from "claude-code";
-import { boardItems, boardLines, itemCommand, nextWidgetMode, type BoardItem, type BoardResponse, type WidgetMode } from "./board-view.js";
+import {
+  boardItems,
+  clean,
+  boardLines,
+  itemCommand,
+  nextWidgetMode,
+  widgetMode,
+  type BoardItem,
+  type BoardResponse,
+  type WidgetMode,
+} from "./board-view.js";
 
 interface Daemon {
   base: string;
@@ -81,7 +91,6 @@ async function poll($: EngineInterface, chain: number): Promise<void> {
       const fresh = JSON.parse(response.text) as BoardResponse;
       delay = 1;
       board = fresh;
-      mode ??= fresh.ui.widget;
       status = "";
       $.ui.invalidate("ui.render");
     }
@@ -139,20 +148,20 @@ export const register: Register = (on) => {
   });
 
   on("command.run", { command: "bridge-board" }, async ($) => {
-    await $.ui.open({ id: PANE, title: "agent-bridge", focus: true, closeOnEscape: true });
+    await $.ui.open({ id: PANE, title: "agent-bridge board", focus: true, closeOnEscape: true, rows: 40, columns: 100 });
     return {};
   });
 
   on("command.run", { command: "bridge-widget" }, async ($) => {
-    mode = nextWidgetMode(mode ?? board?.ui.widget ?? "compact");
+    mode = nextWidgetMode(board === undefined ? (mode ?? "off") : widgetMode(board, mode));
     $.ui.invalidate("ui.render");
     $.ui.toast(`agent-bridge widget: ${mode}`);
     return {};
   });
 
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
-    if (board === undefined || mode === undefined || e.props.hasSurvey) return next(e);
-    const lines = boardLines(board.workspaces, mode, e.props.bodyColumns);
+    if (board === undefined || e.props.hasSurvey) return next(e);
+    const lines = boardLines(board.workspaces, widgetMode(board, mode), e.props.bodyColumns);
     if (lines.length === 0) return next(e);
     const { Box, Text } = $.ui.resolve(e);
     return Box({
@@ -169,12 +178,12 @@ export const register: Register = (on) => {
     const shown = board;
     const footer = Button({
       key: "widget",
-      label: `widget ${mode ?? "compact"}`,
+      label: `widget ${shown === undefined ? "off" : widgetMode(shown, mode)}`,
       hotkey: "w",
       plain: true,
       dimColor: true,
       onPress: () => {
-        mode = nextWidgetMode(mode ?? shown?.ui.widget ?? "compact");
+        mode = nextWidgetMode(shown === undefined ? (mode ?? "off") : widgetMode(shown, mode));
         $.ui.invalidate("ui.render");
       },
     });
@@ -193,7 +202,9 @@ export const register: Register = (on) => {
         flexDirection: "column",
         marginBottom: 1,
         children: [
-          Text({ bold: true, children: [`⇄ ${workspace.workspace}`] }),
+          Text({ bold: true, children: [clean(`⇄ ${workspace.workspace} · desk ${workspace.desk.name ?? workspace.desk.address}`)] }),
+          ...(workspace.overview === null ? [] : [Text({ bold: true, children: ["Overview"] }), Text({ children: [clean(workspace.overview)] })]),
+          ...(questions.length === 0 ? [] : [Text({ bold: true, children: ["Questions for you"] })]),
           ...questions.flatMap((item) => [
             Text({ color: "warning", children: [`? ${item.label}`] }),
             ...(item.detail === "" ? [] : [Text({ dimColor: true, children: [item.detail] })]),
@@ -208,6 +219,14 @@ export const register: Register = (on) => {
               },
             }),
           ]),
+          ...(workspace.statuses.length === 0 ? [] : [Text({ bold: true, children: ["Agents"] })]),
+          ...workspace.statuses.map((agentStatus) =>
+            Text({
+              dimColor: true,
+              children: [clean(`${agentStatus.name ?? agentStatus.address}: ${agentStatus.trust === "untrusted" ? "(untrusted) " : ""}${agentStatus.text}`)],
+            }),
+          ),
+          Text({ bold: true, children: [`Todos (${workspace.todos.open.length} open, ${workspace.todos.done} done)`] }),
           ...todos.map((item) => {
             hotkey += 1;
             return Box({

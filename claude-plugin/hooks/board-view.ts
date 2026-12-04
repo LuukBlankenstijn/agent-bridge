@@ -58,17 +58,21 @@ export interface BoardItem {
   done: boolean;
 }
 
-const COMPACT_TODOS = 4;
-const FULL_TODOS = 8;
-const OVERVIEW_LINES = 6;
+const COMPACT_OVERVIEW_LINES = 2;
+const FULL_OVERVIEW_LINES = 6;
 
 export function nextWidgetMode(mode: WidgetMode): WidgetMode {
   return WIDGET_MODES[(WIDGET_MODES.indexOf(mode) + 1) % WIDGET_MODES.length] ?? "compact";
 }
 
+export function widgetMode(response: BoardResponse, chosen: WidgetMode | undefined): WidgetMode {
+  if (chosen !== undefined) return chosen;
+  return response.workspaces.some((board) => board.desk.address === response.agent.address) ? response.ui.widget : "off";
+}
+
 const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g;
 
-function clean(text: string): string {
+export function clean(text: string): string {
   return text.replace(CONTROL, " ");
 }
 
@@ -103,25 +107,22 @@ function who(entry: { address: string; name?: string }): string {
 
 export function boardLines(boards: Board[], mode: WidgetMode, width: number): string[] {
   if (mode === "off") return [];
-  const inner = Math.max(10, width - 4);
+  const inner = Math.max(10, width - 2);
   return boards.flatMap((board) => {
+    const questions = board.questions.length;
     const header = [
       `⇄ ${board.workspace}`,
-      `desk ${who(board.desk)}`,
-      board.questions.length > 0 ? `${board.questions.length} question${board.questions.length === 1 ? "" : "s"} for you` : undefined,
-      `todos ${board.todos.open.length} open, ${board.todos.done} done`,
+      questions > 0 ? `${questions} question${questions === 1 ? "" : "s"} for you` : undefined,
+      `${board.todos.open.length} todo${board.todos.open.length === 1 ? "" : "s"} open`,
+      mode === "full" ? `desk ${who(board.desk)}` : undefined,
     ];
     const lines = [fit(header.filter((part) => part !== undefined).join(" · "), width)];
-    if (mode === "full" && board.overview !== null) {
-      lines.push(...wrap(board.overview, inner, OVERVIEW_LINES).map((line) => `  ${line}`));
-    }
+    const overviewLines = mode === "full" ? FULL_OVERVIEW_LINES : COMPACT_OVERVIEW_LINES;
+    if (board.overview !== null) lines.push(...wrap(board.overview, inner, overviewLines).map((line) => `  ${line}`));
     if (mode === "full") {
       for (const question of board.questions) lines.push(`  ? ${fit(marked(question.body, question.trust), inner - 2)}`);
       for (const status of board.statuses) lines.push(`  ${fit(marked(`${who(status)}: ${status.text}`, status.trust), inner)}`);
     }
-    const shown = mode === "full" ? FULL_TODOS : COMPACT_TODOS;
-    for (const todo of board.todos.open.slice(0, shown)) lines.push(`  ☐ ${fit(todo.text, inner - 2)}`);
-    if (board.todos.open.length > shown) lines.push(`  … ${board.todos.open.length - shown} more`);
     return lines;
   });
 }

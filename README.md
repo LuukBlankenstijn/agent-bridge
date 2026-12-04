@@ -131,10 +131,13 @@ that created it; agents elsewhere join it as `name@machine` (joining from an `un
 
 #### The board
 
-Every session in a workspace shows a small widget above the prompt: the workspace, its desk, how many questions wait
-for you and the open todos. It updates as agents work. The toggle key (`Alt+W`) cycles it between compact (todos),
-full (also the desk's overview, open questions and every agent's status) and off. The board key (`Alt+Shift+W`)
-opens the board, where you tick off, reopen, drop or add todos and answer questions. Both keys are set in the config.
+The desk's session shows a small status widget above the prompt: the workspace, how many questions wait for you, how
+many todos are open, and the desk's overview of what is going on. It updates as agents work. Other sessions start
+with it off. The toggle key (`Alt+W`) cycles it between compact, full (also every open question and every agent's
+status) and off, in any session. The todos themselves are on the board: the board key (`Alt+Shift+W`) opens it as a
+large overlay with the desk's overview, open questions, every agent's status and the todos. Move with ↑/↓ (or j/k),
+tick off or reopen a todo or answer a question with Enter, drop a todo with `d`, add one with `a`, close with Esc.
+Both keys are set in the config. Claude Code has no overlays: there the board is a pane docked beside the transcript.
 
 | Client | Widget | Board |
 |---|---|---|
@@ -186,7 +189,7 @@ how long notes are held back; `deskDigestMinutes` (default 10) how often a `dige
 { "ui": { "widget": "compact", "keys": { "toggle": "alt+w", "board": "alt+shift+w" } } }
 ```
 
-`ui.widget` is the widget's starting mode (`compact`, `full` or `off`); `ui.keys` are the hotkeys, applied when a
+`ui.widget` is the widget's starting mode in the desk's session (`compact`, `full` or `off`); `ui.keys` are the hotkeys, applied when a
 session starts.
 
 ## License

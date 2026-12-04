@@ -1,12 +1,57 @@
 import { Plugin } from "@opencode/plugin/tui";
-import { createMemo, createSignal, For, onCleanup, type Accessor } from "solid-js";
+import type { PanelInput } from "@opencode/plugin/tui/context";
+import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dataDir, ensureSetup, loadConfig, uiSettings } from "../dist/src/config.js";
 import { boardCommand, readBoard } from "../dist/src/events.js";
-import { boardItems, boardLines, itemCommand, nextWidgetMode } from "../dist/claude-plugin/hooks/board-view.js";
-import type { BoardItem, BoardResponse, UiSettings, WidgetMode } from "../claude-plugin/hooks/board-view.ts";
+import { boardItems, boardLines, clean, itemCommand, nextWidgetMode, widgetMode } from "../dist/claude-plugin/hooks/board-view.js";
+import type { Board, BoardItem, BoardResponse, UiSettings, WidgetMode } from "../claude-plugin/hooks/board-view.ts";
 
 const RETRY_MS = 3_000;
+const BOARD_PANEL = "agent-bridge.board";
+const BOARD_HINT = "↑↓ move · enter tick off or answer · d drop · a add a todo · esc close";
+
+interface Row {
+  text: string;
+  indent: number;
+  tone: "heading" | "base" | "muted";
+  item?: number;
+}
+
+function boardRows(boards: Board[], items: BoardItem[]): Row[] {
+  const rows: Row[] = [];
+  const add = (text: string, indent: number, tone: Row["tone"], item?: number) => rows.push({ text, indent, tone, item });
+  for (const board of boards) {
+    const own = items.flatMap((item, index) => (item.workspace === board.workspace ? [{ item, index }] : []));
+    if (rows.length > 0) add("", 0, "base");
+    add(clean(`⇄ ${board.workspace} · desk ${board.desk.name ?? board.desk.address}`), 0, "heading");
+    if (board.overview !== null) {
+      add("Overview", 1, "heading");
+      add(clean(board.overview), 3, "base");
+    }
+    const questions = own.filter(({ item }) => item.kind === "question");
+    if (questions.length > 0) {
+      add("Questions for you", 1, "heading");
+      for (const { item, index } of questions) {
+        add(`? ${item.label}`, 3, "base", index);
+        for (const line of item.detail.split("\n").filter((line) => line.trim() !== "")) add(line, 5, "muted");
+      }
+    }
+    if (board.statuses.length > 0) {
+      add("Agents", 1, "heading");
+      for (const status of board.statuses) {
+        const text = clean(status.text);
+        add(clean(`${status.name ?? status.address}: ${status.trust === "untrusted" ? `(untrusted) ${text}` : text}`), 3, "base");
+      }
+    }
+    const todos = own.filter(({ item }) => item.kind === "todo");
+    add(`Todos (${board.todos.open.length} open, ${board.todos.done} done)`, 1, "heading");
+    if (todos.length === 0) add("nothing yet", 3, "muted");
+    for (const { item, index } of todos) add(`${item.done ? "☑" : "☐"} ${item.label}`, 3, item.done ? "muted" : "base", index);
+  }
+  return rows;
+}
 
 interface Watcher {
   board: Accessor<BoardResponse | undefined>;
@@ -59,8 +104,10 @@ export default Plugin.define({
       };
     };
 
-    const modeOf = (session: string): WidgetMode =>
-      modes()[session] ?? watchers.get(session)?.board()?.ui.widget ?? ui().widget;
+    const modeOf = (session: string): WidgetMode => {
+      const response = watchers.get(session)?.board();
+      return response === undefined ? (modes()[session] ?? "off") : widgetMode(response, modes()[session]);
+    };
 
     const currentSession = (): string | undefined => {
       const route = context.ui.router.current();
@@ -86,13 +133,13 @@ export default Plugin.define({
       context.ui.toast.show({ title: "agent-bridge", message: `Widget: ${mode}`, variant: "info", duration: 1500 });
     };
 
-    const addTodo = async (session: string, response: BoardResponse) => {
+    const addTodo = async (session: string, boards: Board[]) => {
       const workspace =
-        response.workspaces.length === 1
-          ? response.workspaces[0].workspace
+        boards.length === 1
+          ? boards[0].workspace
           : await context.ui.dialog.select({
               title: "Add a todo to",
-              options: response.workspaces.map((board) => ({ title: board.workspace, value: board.workspace })),
+              options: boards.map((board) => ({ title: board.workspace, value: board.workspace })),
             });
       if (workspace === undefined) return;
       const text = await context.ui.dialog.prompt({ title: `New todo in ${workspace}` });
@@ -107,60 +154,121 @@ export default Plugin.define({
       if (text?.trim()) await run(session, itemCommand(item, "answer", text.trim()));
     };
 
+    const BoardPanel = (props: { panel: PanelInput }) => {
+      const session = props.panel.sessionID;
+      const watched = watch(session);
+      onCleanup(watched.release);
+      const boards = () => watched.board()?.workspaces ?? [];
+      const items = createMemo(() => boardItems(boards()));
+      const rows = createMemo(() => boardRows(boards(), items()));
+      const [cursor, setCursor] = createSignal<{ item?: BoardItem; index: number }>({ index: 0 });
+      const at = createMemo(() => {
+        const { item: chosen, index } = cursor();
+        const found = items().findIndex(
+          (item) => item.kind === chosen?.kind && item.workspace === chosen.workspace && item.id === chosen.id,
+        );
+        return found !== -1 ? found : Math.max(0, Math.min(index, items().length - 1));
+      });
+      let scroll: ScrollBoxRenderable | undefined;
+      createEffect(() => {
+        const index = at();
+        if (items().length > 0) scroll?.scrollChildIntoView(`agent-bridge-item-${index}`);
+      });
+      const move = (by: number) => {
+        const index = Math.max(0, Math.min(items().length - 1, at() + by));
+        const item = items()[index];
+        if (item !== undefined) setCursor({ item, index });
+      };
+      const confirm = () => {
+        const item = items()[at()];
+        if (item === undefined) return;
+        void (item.kind === "question" ? answer(session, item) : run(session, itemCommand(item, "toggle")));
+      };
+      const drop = () => {
+        const item = items()[at()];
+        if (item?.kind === "todo") void run(session, itemCommand(item, "drop"));
+      };
+      context.keymap.layer(() => ({
+        commands: [
+          { bind: "up,k", title: "Previous board item", group: "agent-bridge", run: () => move(-1) },
+          { bind: "down,j", title: "Next board item", group: "agent-bridge", run: () => move(1) },
+          { bind: "return,space", title: "Tick off the todo or answer the question", group: "agent-bridge", run: confirm },
+          { bind: "d", title: "Drop the todo", group: "agent-bridge", run: drop },
+          { bind: "a", title: "Add a todo", group: "agent-bridge", run: () => void addTodo(session, boards()) },
+          { bind: "escape", title: "Close the board", group: "agent-bridge", run: () => props.panel.close() },
+        ],
+      }));
+      const fg = (row: Row) =>
+        row.item === at()
+          ? context.theme.text.action.primary.focused
+          : row.tone === "muted"
+            ? context.theme.text.muted
+            : context.theme.text.base;
+      return (
+        <box flexDirection="column" flexGrow={1} minHeight={0} paddingLeft={1} paddingRight={1}>
+          <text flexShrink={0} wrapMode="none" attributes={TextAttributes.BOLD} fg={context.theme.text.base}>
+            {`agent-bridge board · ${watched.board()?.agent.name ?? session}`}
+          </text>
+          <scrollbox ref={(element: ScrollBoxRenderable) => (scroll = element)} flexGrow={1} minHeight={0} paddingTop={1}>
+            <Show
+              when={watched.board() !== undefined}
+              fallback={<text fg={context.theme.text.muted}>Loading the board…</text>}
+            >
+              <Show when={boards().length > 0} fallback={<text fg={context.theme.text.muted}>This agent is in no workspace.</text>}>
+                <For each={rows()}>
+                  {(row) => (
+                    <box
+                      id={row.item === undefined ? undefined : `agent-bridge-item-${row.item}`}
+                      flexDirection="row"
+                      flexShrink={0}
+                      paddingLeft={Math.max(0, row.indent - 2)}
+                      backgroundColor={row.item === at() ? context.theme.background.action.primary.focused : undefined}
+                    >
+                      <text flexShrink={0} width={Math.min(2, row.indent)} fg={fg(row)}>
+                        {row.item === at() ? "❯" : ""}
+                      </text>
+                      <text
+                        flexGrow={1}
+                        minWidth={0}
+                        wrapMode="word"
+                        fg={fg(row)}
+                        attributes={row.tone === "heading" ? TextAttributes.BOLD : TextAttributes.NONE}
+                      >
+                        {row.text}
+                      </text>
+                    </box>
+                  )}
+                </For>
+              </Show>
+            </Show>
+          </scrollbox>
+          <text flexShrink={0} wrapMode="none" fg={context.theme.text.muted}>
+            {BOARD_HINT}
+          </text>
+        </box>
+      );
+    };
+
     const openBoard = async () => {
       const session = currentSession();
       if (session === undefined) return;
-      let current: string | undefined;
-      for (;;) {
-        let response: BoardResponse;
-        try {
-          response = await readBoard(loadConfig(dir), session, undefined);
-        } catch (error) {
-          context.ui.toast.show({ title: "agent-bridge", message: String(error), variant: "error" });
-          return;
-        }
-        if (response.workspaces.length === 0) {
-          context.ui.toast.show({ title: "agent-bridge", message: "This agent is in no workspace.", variant: "info" });
-          return;
-        }
-        const items = new Map(boardItems(response.workspaces).map((item) => [`${item.kind}:${item.workspace}:${item.id}`, item]));
-        let pending: (() => Promise<void>) | undefined;
-        const later = (action: () => Promise<void>) => {
-          pending = action;
-          context.ui.dialog.clear();
-        };
-        const picked = await context.ui.dialog.select({
-          title: `agent-bridge board · ${response.agent.name}`,
-          placeholder: "Enter ticks a todo or answers a question",
-          current,
-          options: [...items].map(([key, item]) => ({
-            title: item.kind === "question" ? `? ${item.label}` : `${item.done ? "☑" : "☐"} ${item.label}`,
-            value: key,
-            description: item.detail.replace(/\s+/g, " "),
-            category: item.workspace,
-          })),
-          actions: [
-            { bind: "ctrl+a", title: "add todo", selection: "none", onTrigger: () => later(() => addTodo(session, response)) },
-            {
-              bind: "ctrl+d",
-              title: "drop todo",
-              onTrigger: (key: string) => {
-                const item = items.get(key);
-                if (item?.kind === "todo") later(() => run(session, itemCommand(item, "drop")));
-              },
-            },
-          ],
-        });
-        if (pending !== undefined) {
-          await pending();
-          continue;
-        }
-        const item = picked === undefined ? undefined : items.get(picked);
-        if (item === undefined) return;
-        current = picked;
-        if (item.kind === "question") await answer(session, item);
-        else await run(session, itemCommand(item, "toggle"));
+      const open = context.ui.panel.current();
+      if (open?.name === BOARD_PANEL && open.sessionID === session) {
+        context.ui.panel.close();
+        return;
       }
+      let response: BoardResponse;
+      try {
+        response = await readBoard(loadConfig(dir), session, undefined);
+      } catch (error) {
+        context.ui.toast.show({ title: "agent-bridge", message: String(error), variant: "error" });
+        return;
+      }
+      if (response.workspaces.length === 0) {
+        context.ui.toast.show({ title: "agent-bridge", message: "This agent is in no workspace.", variant: "info" });
+        return;
+      }
+      context.ui.panel.open(BOARD_PANEL, { presentation: "fullscreen" });
     };
 
     const Widget = (props: { sessionID: string }) => {
@@ -193,6 +301,14 @@ export default Plugin.define({
     };
 
     context.ui.slot({ append: "session.composer.top", render: (input) => <Widget sessionID={input.sessionID} /> });
+    context.ui.slot({
+      append: "session.panel",
+      render: (panel) => (
+        <Show when={panel.name === BOARD_PANEL}>
+          <BoardPanel panel={panel} />
+        </Show>
+      ),
+    });
 
     context.keymap.layer(() => ({
       mode: "global",
