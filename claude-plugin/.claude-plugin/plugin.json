@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Shows the agent-bridge workspace board above the prompt: todos, open questions and what each agent does",
   "author": { "name": "Luuk Blankenstijn" },
   "homepage": "https://github.com/LuukBlankenstijn/agent-bridge",
