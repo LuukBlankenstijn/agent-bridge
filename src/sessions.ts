@@ -6,6 +6,7 @@ import type { AgentSession } from "./store.js";
 
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const DEFAULT_RENAME_HINT_HOURS = 2;
+const STARTING_NAME_HINT_MS = 15 * 60_000;
 const DEFAULT_MAILBOX_DAYS = 7;
 
 function newAgentId(): string {
@@ -158,12 +159,13 @@ export class Sessions {
   renameHint(id: string): string | undefined {
     const session = this.store.session(id);
     if (session === undefined) return undefined;
-    const period = (this.bridge.config().renameHintHours ?? DEFAULT_RENAME_HINT_HOURS) * 3600_000;
+    const named = session.namedAt !== null;
+    const period = named ? (this.bridge.config().renameHintHours ?? DEFAULT_RENAME_HINT_HOURS) * 3600_000 : STARTING_NAME_HINT_MS;
     const now = Date.now();
     const namedAt = session.namedAt === null ? 0 : Date.parse(session.namedAt);
     if (now - namedAt < period || now - (this.hinted.get(id) ?? 0) < period) return undefined;
     this.hinted.set(id, now);
-    const starting = session.namedAt === null ? " (the name you started with)" : "";
+    const starting = named ? "" : " (the name you started with)";
     return `Your agent-bridge name is "${session.name}"${starting}. If it no longer says what you are working on, change it with rename.`;
   }
 

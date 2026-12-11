@@ -300,6 +300,23 @@ describe("agents on one machine", () => {
     process.env.AGENT_BRIDGE_HOME = home;
   });
 
+  test("mail waiting for a resumed agent reaches each new stream of its client, whichever connects first", async () => {
+    const first = await alice.session("pid-8", { folder: "repo" });
+    await linkSession(alice.config, "pid-8", "client-session-8");
+    const id = first.hello.meta.id;
+    first.close();
+    await eventually(() => (alice.daemon.bridge.sessions.isLive(id) ? undefined : true), "first session closed");
+    const waiting = await call(writer, "send", { to: `alice/${id}`, subject: "", body: "waiting for the resume" });
+
+    await linkSession(alice.config, "pid-9", "client-session-8");
+    const server = await alice.session("pid-9", { folder: "repo" });
+    const extension = await alice.session("pid-9", { folder: "repo" });
+    assert.deepEqual([server.hello.meta.id, extension.hello.meta.id], [id, id]);
+    await eventually(() => extension.events.find((e) => e.meta.id === waiting.id), "waiting mail on the later stream");
+    server.close();
+    extension.close();
+  });
+
   test("a mailbox that is not resumed in time expires, and the sender is told, also with trusted machines around", async () => {
     alice.daemon.bridge.store.addPeer({ node: "friend", url: "https://friend", cert: "", fingerprint: "friend-fp", verified: true });
     const gone = await alice.session("pid-7", { folder: "repo" });

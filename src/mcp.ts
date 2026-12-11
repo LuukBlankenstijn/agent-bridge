@@ -633,7 +633,7 @@ function streamEvents(bridge: Bridge, live: Live, resumed: boolean, req: Incomin
   };
   const name = bridge.store.session(live.id)?.name ?? live.id;
   push({ content: "", meta: { bridge: "agent-bridge", kind: "hello", id: live.id, name, address: address() } });
-  pushWaiting(!resumed && live.streams === 1);
+  pushWaiting(!resumed);
   for (const join of bridge.workspaces.pendingJoins()) onJoin(join);
   const listeners = {
     message: onMessage,
