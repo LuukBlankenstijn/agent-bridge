@@ -205,8 +205,9 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
         '"node/id" or "node/name" on a known machine, or "name@host" (optionally "name@host:port") to reach a machine for ' +
         "the first time. A name is looked up among running agents when you send; replies and threads use the id. " +
         "The result says when the agent is not running; it then gets the message when its session resumes. " +
-        "Messages to other machines are queued and delivered in the background; you are told if one does not arrive. " +
-        'A message stays "held_by_receiver" until the user on the other machine accepts the conversation.',
+        "To another machine the result has the delivery state: delivered, held_by_receiver (until the user on the other " +
+        "machine accepts the conversation), failed with the error, or queued when the machine cannot be reached right " +
+        "now; queued messages are retried in the background and you are told if one does not arrive.",
       inputSchema: {
         to: z.string(),
         subject: z.string().max(1000),
@@ -330,17 +331,18 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
     },
   );
 
-  const peers = () => ({
+  const peers = async () => ({
     you: address,
     name: bridge.store.session(agent)?.name,
     yourCertificate: new X509Certificate(bridge.identity.cert).fingerprint256,
     localAgents: bridge.sessions.running().map((s) => ({ address: bridge.address(s.id), name: s.name, folder: s.folder })),
-    machines: bridge.store.peers().map((p) => ({
-      node: p.node,
-      url: p.url,
-      certificate: p.fingerprint,
-      level: bridge.store.level(p.fingerprint),
-    })),
+    machines: await Promise.all(
+      bridge.store.peers().map(async (p) => {
+        const level = bridge.store.level(p.fingerprint);
+        const machine = { node: p.node, url: p.url, certificate: p.fingerprint, level };
+        return p.verified && level !== "blocked" ? { ...machine, ...(await bridge.agentsOn(p)) } : machine;
+      }),
+    ),
     waitingForAcceptance: bridge.store.conversationRequests(address),
   });
 
@@ -349,10 +351,12 @@ export function agentServer(bridge: Bridge, agent: string): McpServer {
     {
       description:
         "Show your own address and name, the running agents on this machine (address, name and folder), the machines " +
-        "this one knows, and conversations from other machines waiting for the user to accept them.",
+        "this one knows with their running agents (a machine shows its agents only to machines it marked known or " +
+        "trusted; unreachable says why it did not answer), and conversations from other machines waiting for the user " +
+        "to accept them.",
       inputSchema: {},
     },
-    async () => result(peers()),
+    async () => result(await peers()),
   );
 
   server.registerTool(

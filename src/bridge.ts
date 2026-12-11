@@ -4,8 +4,19 @@ import { basename, isAbsolute } from "node:path";
 import { z } from "zod";
 import { Blobs } from "./blobs.js";
 import { assertName, loadConfig, MAX_BODY_BYTES, paths, type Config } from "./config.js";
+import { helloAnswer } from "./discovery.js";
 import { Sessions } from "./sessions.js";
-import { newId, nodeOf, now, Store, type ConversationRequest, type MachineLevel, type Message, type Peer } from "./store.js";
+import {
+  newId,
+  nodeOf,
+  now,
+  Store,
+  type AgentSession,
+  type ConversationRequest,
+  type MachineLevel,
+  type Message,
+  type Peer,
+} from "./store.js";
 import { fetchCert, peerRequest, PROTOCOL, type Identity } from "./tls.js";
 import { Workspaces } from "./workspace.js";
 
@@ -24,6 +35,14 @@ export interface SendResult {
   state: Message["state"];
   online?: boolean;
   note?: string;
+  error?: string;
+}
+
+export interface Attempt {
+  state: "delivered" | "held_by_receiver" | "failed" | "queued";
+  to: string;
+  online?: boolean;
+  error?: string;
 }
 
 export interface Delivery {
@@ -42,9 +61,16 @@ export interface UndeliveredEvent {
   error?: string;
 }
 
+export type RemoteAgents = { agents: { address: string; name: string }[] } | { unreachable: string };
+
 const MAX_UNTRUSTED_PEERS = 50;
+const FIRST_ATTEMPT_WAIT_MS = 5_000;
+const AGENT_LIST_TIMEOUT_MS = 3_000;
 
 const OFFLINE_NOTE = "the agent is not running; it gets this message when its session resumes, unless the mailbox expires first";
+const HELD_NOTE = "the user on the other machine has to accept this conversation first; it is delivered then";
+const RETRY_NOTE = "not delivered yet; it is retried in the background and you are told if it fails for good";
+const PENDING_NOTE = "still on its way; you are told if it does not arrive";
 
 const singleLine = /^[^\r\n]*$/;
 
@@ -98,6 +124,7 @@ export class Bridge extends EventEmitter {
   readonly identity: Identity;
   readonly workspaces: Workspaces;
   readonly sessions: Sessions;
+  private readonly attempts = new Map<string, (attempt: Attempt) => void>();
 
   constructor(readonly dir: string) {
     super();
@@ -232,10 +259,50 @@ export class Bridge extends EventEmitter {
     };
     this.store.insertMessage(message);
 
-    this.emit(local ? "message" : "queued", message);
-    if (!local) return { id, thread, to, state, note: "you are told if the agent is not running when it arrives" };
+    if (!local) return this.firstAttempt(message);
+    this.emit("message", message);
     const online = this.sessions.isLive(target.agent);
     return { id, thread, to, state, online, ...(online ? {} : { note: OFFLINE_NOTE }) };
+  }
+
+  private async firstAttempt(message: Message): Promise<SendResult> {
+    const { promise, resolve } = Promise.withResolvers<Attempt | undefined>();
+    this.attempts.set(message.id, resolve);
+    const timer = setTimeout(() => resolve(undefined), FIRST_ATTEMPT_WAIT_MS);
+    this.emit("queued", message);
+    const attempt = await promise;
+    clearTimeout(timer);
+    this.attempts.delete(message.id);
+    const sent = { id: message.id, thread: message.thread };
+    if (attempt === undefined) return { ...sent, to: message.to, state: "queued", note: PENDING_NOTE };
+    const { state, to, online, error } = attempt;
+    if (state === "delivered") return { ...sent, to, state, online, ...(online ? {} : { note: OFFLINE_NOTE }) };
+    if (state === "held_by_receiver") return { ...sent, to, state, note: HELD_NOTE };
+    if (state === "failed") return { ...sent, to, state, error };
+    return { ...sent, to, state, error, note: RETRY_NOTE };
+  }
+
+  settle(id: string, attempt: Attempt): boolean {
+    const waiting = this.attempts.get(id);
+    this.attempts.delete(id);
+    waiting?.(attempt);
+    return waiting !== undefined;
+  }
+
+  agentsSeenBy(peer: Peer | undefined): AgentSession[] {
+    const level = peer === undefined ? "unknown" : this.store.level(peer.fingerprint);
+    return peer?.verified && (level === "known" || level === "trusted") ? this.sessions.running() : [];
+  }
+
+  async agentsOn(peer: Peer): Promise<RemoteAgents> {
+    try {
+      const response = await peerRequest(peer, this.identity, "GET", "/hello", { timeoutMs: AGENT_LIST_TIMEOUT_MS });
+      if (response.status !== 200) return { unreachable: `HTTP ${response.status}: ${response.body.trim()}` };
+      const { agents } = helloAnswer.parse(JSON.parse(response.body));
+      return { agents: agents.map((a) => ({ address: `${peer.node}/${a.id}`, name: a.name })) };
+    } catch (error) {
+      return { unreachable: String(error) };
+    }
   }
 
   receive(peer: Peer, payload: unknown): Delivery {
@@ -245,11 +312,14 @@ export class Bridge extends EventEmitter {
     const from = splitAddress(m.from);
     const target = splitAddress(m.to);
     if (from.node !== peer.node) throw new PeerError(403, `peer ${peer.node} cannot send as ${m.from}`);
-    const agent = target.node === this.identity.node ? this.sessions.resolve(target.agent) : undefined;
-    if (agent === undefined) throw new PeerError(404, `no agent ${m.to} here`);
-    if (Buffer.byteLength(m.body) > MAX_BODY_BYTES) throw new PeerError(413, "body too large");
     const level = this.store.level(peer.fingerprint);
     if (level === "blocked") throw new PeerError(403, "this machine is blocked here");
+    const agent = target.node === this.identity.node ? this.sessions.resolve(target.agent) : undefined;
+    if (agent === undefined) {
+      const running = this.agentsSeenBy(peer).map((s) => `${s.name} (${s.id})`);
+      throw new PeerError(404, `no agent "${m.to}" is running here${running.length === 0 ? "" : `; running: ${running.join(", ")}`}`);
+    }
+    if (Buffer.byteLength(m.body) > MAX_BODY_BYTES) throw new PeerError(413, "body too large");
     const autoAccepted =
       (level === "known" || level === "trusted") &&
       this.store.conversation(m.thread, agent, m.from)?.status !== "revoked";

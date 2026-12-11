@@ -27,6 +27,7 @@ import {
 import type { BoardResponse } from "../claude-plugin/hooks/board-view.ts";
 import { isOlder } from "../src/launch.js";
 import { boardKey, type BoardKey } from "../src/omp-board.js";
+import agentBridge from "../src/omp-extension.js";
 import { Store } from "../src/store.js";
 import { X509Certificate } from "node:crypto";
 import { peerRequest } from "../src/tls.js";
@@ -262,6 +263,43 @@ describe("agents on one machine", () => {
     linkedFirst.close();
   });
 
+  test("an omp agent keeps its id and gets its mail while omp restarts the agent-bridge MCP server", async () => {
+    const home = process.env.AGENT_BRIDGE_HOME;
+    process.env.AGENT_BRIDGE_HOME = alice.dir;
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const shown: string[] = [];
+    const pi = {
+      on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler),
+      sendMessage: (message: { content: string }) => shown.push(message.content),
+      registerMessageRenderer: () => {},
+      registerShortcut: () => {},
+      registerCommand: () => {},
+    };
+    agentBridge(pi as unknown as Parameters<typeof agentBridge>[0]);
+    const omp = String(process.pid);
+    const ctx = { sessionManager: { getSessionId: () => "omp-session-1" }, agent: { kind: "main" }, hasUI: false, ui: {} };
+    await handlers.get("session_start")!({}, ctx);
+    const id = (await eventually(() => alice.daemon.bridge.sessions.current(omp), "omp event stream")).id;
+
+    const firstServer = await alice.session(omp, { folder: "repo" });
+    assert.equal(firstServer.hello.meta.id, id);
+    firstServer.close();
+    await sleep(200);
+    const listed = (await call(writer, "peers")).localAgents.map((a: { address: string }) => a.address);
+    assert.ok(listed.includes(`alice/${id}`));
+    const sent = await call(writer, "send", { to: `alice/${id}`, subject: "", body: "between two servers" });
+    assert.equal(sent.online, true);
+    await eventually(() => shown.find((text) => text.includes("between two servers")), "message shown in omp");
+
+    const secondServer = await alice.session(omp, { folder: "repo" });
+    assert.equal(secondServer.hello.meta.id, id);
+    await sleep(200);
+    assert.equal(shown.filter((text) => text.includes("between two servers")).length, 1);
+    secondServer.close();
+    handlers.get("session_shutdown")!();
+    process.env.AGENT_BRIDGE_HOME = home;
+  });
+
   test("a mailbox that is not resumed in time expires, and the sender is told, also with trusted machines around", async () => {
     alice.daemon.bridge.store.addPeer({ node: "friend", url: "https://friend", cert: "", fingerprint: "friend-fp", verified: true });
     const gone = await alice.session("pid-7", { folder: "repo" });
@@ -289,7 +327,6 @@ describe("agents on two machines", () => {
   let helper: Client;
   let other: Client;
   let helperEvents: PushEvent[];
-  let writerEvents: PushEvent[];
   const bobHost = () => `127.0.0.1:${bob.config.peerPort}`;
 
   before(async () => {
@@ -299,7 +336,6 @@ describe("agents on two machines", () => {
     helper = await bob.agent("helper");
     other = await bob.agent("other");
     helperEvents = bob.events("helper");
-    writerEvents = alice.events("writer");
     await sleep(100);
   });
 
@@ -311,11 +347,8 @@ describe("agents on two machines", () => {
     writeFileSync(file, Buffer.from([0, 1, 2, 3, 255]));
     const opened = await call(writer, "send", { to: `helper@${bobHost()}`, subject: "loader", body: "see attachment", attachments: [file] });
     assert.equal(opened.to, "bob/helper");
-    assert.equal(opened.state, "queued");
-
-    await stateAt(alice, opened.id, "held_by_receiver");
-    const held = await eventually(() => writerEvents.find((e) => e.meta.kind === "undelivered"), "undelivered event");
-    assert.deepEqual([held.meta.id, held.meta.problem], [opened.id, "held"]);
+    assert.equal(opened.state, "held_by_receiver");
+    assert.match(opened.note, /has to accept this conversation/);
     assert.equal((await call(helper, "inbox")).length, 0);
     await assert.rejects(call(helper, "read", { id: opened.id }), /no message/);
     const request = await eventually(() => helperEvents.find((e) => e.meta.kind === "request"), "request event");
@@ -338,7 +371,7 @@ describe("agents on two machines", () => {
     assert.deepEqual(readFileSync(dest), Buffer.from([0, 1, 2, 3, 255]));
 
     const answer = await call(helper, "reply", { id: opened.id, body: "got it" });
-    assert.equal(answer.state, "queued");
+    assert.equal(answer.state, "delivered");
     await stateAt(bob, answer.id, "delivered");
     const followUp = await call(writer, "reply", { id: answer.id, body: "thanks" });
     await stateAt(alice, followUp.id, "delivered");
@@ -378,11 +411,16 @@ describe("agents on two machines", () => {
     const hello = await call(visitor, "send", { to: `desk@127.0.0.1:${host.config.peerPort}`, subject: "", body: "hi" });
     await stateAt(guest, hello.id, "held_by_receiver");
     const { yourCertificate } = await call(visitor, "peers");
+    const listed = async () =>
+      (await call(visitor, "peers")).machines.find((m: { node: string }) => m.node === "host").agents.map((a: { name: string }) => a.name);
+    assert.deepEqual(await listed(), []);
     assert.match(await bridgeCommand(host, "desk", `machine guest known ${yourCertificate.slice(0, 23)}`), /is now known/);
     assert.deepEqual(await visible(), [["host", ["desk", "lab"]]]);
+    assert.deepEqual(await listed(), ["desk", "lab"]);
 
     await bridgeCommand(host, "desk", "machine guest blocked");
     assert.deepEqual(await visible(), [["host", []]]);
+    assert.deepEqual(await listed(), []);
     const refused = await call(visitor, "send", { to: "host/desk", subject: "", body: "blocked?" });
     await stateAt(guest, refused.id, "failed");
   });
@@ -428,15 +466,13 @@ describe("agents on two machines", () => {
     const lab = await createNode("lab");
     const desk = await createNode("desk");
     const sender = await desk.agent("sender");
-    const senderEvents = desk.events("sender");
     const worker = await lab.session("pid-w", { folder: "repo" });
     const workerAgent = await lab.connect("pid-w");
     await call(workerAgent, "rename", { name: "builder" });
     const workerAddress = `lab/${worker.hello.meta.id}`;
 
     const first = await call(sender, "send", { to: `builder@127.0.0.1:${lab.config.peerPort}`, subject: "", body: "hi" });
-    assert.equal(first.to, "lab/builder");
-    await eventually(() => (desk.daemon.bridge.store.message(first.id)?.to === workerAddress ? true : undefined), "id from the receiver");
+    assert.deepEqual([first.to, first.state], [workerAddress, "held_by_receiver"]);
     assert.match(await bridgeCommand(lab, "pid-w", `accept ${first.thread}`), /1 held message/);
     const pushed = await eventually(() => worker.events.find((e) => e.meta.id === first.id), "message at the worker");
     assert.equal(pushed.meta.name, "sender");
@@ -446,8 +482,8 @@ describe("agents on two machines", () => {
     worker.close();
     await eventually(() => (lab.daemon.bridge.sessions.isLive(worker.hello.meta.id) ? undefined : true), "worker stopped");
     const later = await call(sender, "reply", { id: reply.id, body: "are you there?" });
-    assert.equal(later.to, workerAddress);
-    await eventually(() => senderEvents.find((e) => e.meta.kind === "offline" && e.meta.id === later.id), "offline notice");
+    assert.deepEqual([later.to, later.state, later.online], [workerAddress, "delivered", false]);
+    assert.match(later.note, /not running/);
   });
 
   test("a machine on an older protocol is refused with a request to update", async () => {
@@ -478,13 +514,11 @@ describe("agents on two machines", () => {
 
   test("a message the peer refuses fails and the sender is told, without blocking later messages", async () => {
     const typo = await call(writer, "send", { to: "bob/aii", subject: "typo", body: "lost" });
+    assert.equal(typo.state, "failed");
+    assert.match(typo.error, /HTTP 404: no agent "bob\/aii" is running here$/);
     const valid = await call(writer, "send", { to: "bob/helper", subject: "valid", body: "arrives" });
     await eventually(() => bob.daemon.bridge.store.message(valid.id), "valid message at bob");
-    const failed = alice.daemon.bridge.store.message(typo.id);
-    assert.equal(failed?.state, "failed");
-    assert.match(failed?.lastError ?? "", /HTTP 404/);
-    const told = await eventually(() => writerEvents.find((e) => e.meta.id === typo.id), "failure event");
-    assert.equal(told.meta.problem, "failed");
+    assert.equal(alice.daemon.bridge.store.message(typo.id)?.state, "failed");
   });
 
   test("an unaccepted machine reserves no name and cannot upload", async () => {
@@ -540,6 +574,9 @@ describe("agents on two machines", () => {
     assert.match(await set(`machine laptop known ${yourCertificate.slice(0, 23).toLowerCase()}`), /2 held message/);
     await stateAt(laptop, first.id, "delivered");
     await stateAt(laptop, toB.id, "delivered");
+    const missing = await call(sender, "send", { to: "home/c", subject: "", body: "nobody" });
+    assert.equal(missing.state, "failed");
+    assert.match(missing.error, /no agent "home\/c" is running here; running: a \(a\), b \(b\)/);
 
     const direct = await call(sender, "send", { to: "home/a", subject: "", body: "no accept needed" });
     await stateAt(laptop, direct.id, "delivered");
@@ -571,10 +608,10 @@ describe("agents on two machines", () => {
   test("messages to an offline machine are retried until it is back, and the sender is told", async () => {
     await bob.daemon.close();
     const opened = await call(writer, "send", { to: "bob/helper", subject: "offline", body: "first" });
-    await eventually(() => alice.daemon.bridge.store.message(opened.id)?.lastError ?? undefined, "delivery error");
+    assert.equal(opened.state, "queued");
+    assert.match(opened.error, /ECONNREFUSED/);
+    assert.match(opened.note, /retried in the background/);
     assert.equal(alice.daemon.bridge.store.message(opened.id)?.state, "queued");
-    const told = await eventually(() => writerEvents.find((e) => e.meta.id === opened.id), "retrying event");
-    assert.equal(told.meta.problem, "retrying");
 
     bob.daemon = await startDaemon(bob.dir, 100);
     await eventually(() => bob.daemon.bridge.store.message(opened.id), "delivery after restart");

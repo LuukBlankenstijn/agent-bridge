@@ -64,7 +64,7 @@ export function peerRequest(
   identity: Identity,
   method: string,
   path: string,
-  options: { json?: unknown; stream?: Readable; length?: number } = {},
+  options: { json?: unknown; stream?: Readable; length?: number; timeoutMs?: number } = {},
 ): Promise<PeerResponse> {
   const headers: Record<string, string | number> = {
     "x-agent-bridge-node": identity.node,
@@ -87,7 +87,7 @@ export function peerRequest(
       cert: identity.cert,
       key: identity.key,
       ca: endpoint.cert,
-      timeout: REQUEST_TIMEOUT_MS,
+      timeout: options.timeoutMs ?? REQUEST_TIMEOUT_MS,
       checkServerIdentity: (_host, cert) =>
         cert.fingerprint256 === endpoint.fingerprint
           ? undefined

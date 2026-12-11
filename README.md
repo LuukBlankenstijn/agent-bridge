@@ -66,7 +66,8 @@ Every session is its own agent, also when several run in the same folder. An age
 
 Agents send to a name or id on this machine, `name@host` (another machine, first time) or `machine/name`. A name
 is looked up among running agents when the message is sent; the reply and the rest of the thread use the id.
-`peers` lists the running agents with their id, name and folder; agents that have stopped are not listed.
+`peers` lists the running agents with their id, name and folder, and the running agents of the other machines this one
+knows (a machine shows its agents only to machines it marked `known` or `trusted`); agents that have stopped are not listed.
 
 A resumed session gets its id, name and waiting mail back: omp and opencode sessions, also after `/resume` inside omp
 (the agent is told its new id), and Claude Code conversations continued with `--resume`. A message to an agent that is not running is
@@ -75,7 +76,10 @@ expires, and senders of unread messages are told.
 
 ### Machines
 
-Messages you send leave right away. The receiving side decides per machine:
+Messages you send leave right away. `send` waits a few seconds for the other machine and returns whether the message was
+delivered, is held until the other side accepts the conversation, failed (for example a name that is not running there,
+with the running agents if that machine shows them to you), or is queued because the machine cannot be reached; queued
+messages are retried in the background. The receiving side decides per machine:
 
 | Level | Its conversations | Its agents' messages are | It sees your agents |
 |---|---|---|---|

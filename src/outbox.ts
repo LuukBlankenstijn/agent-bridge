@@ -17,9 +17,19 @@ const deliveryAnswer = z.object({
   online: z.boolean(),
 });
 
+const peerError = z.object({ error: z.string() });
+
+function reason(body: string): string {
+  try {
+    return peerError.parse(JSON.parse(body)).error;
+  } catch {
+    return body.trim();
+  }
+}
+
 function expectOk(response: PeerResponse, what: string): void {
   if (response.status === 200) return;
-  const message = `${what} failed with HTTP ${response.status}: ${response.body.trim()}`;
+  const message = `${what} failed with HTTP ${response.status}: ${reason(response.body)}`;
   const permanent = response.status >= 400 && response.status < 500 && !RETRYABLE_CLIENT_ERRORS.has(response.status);
   throw permanent ? new PermanentFailure(message) : new Error(message);
 }
@@ -70,6 +80,7 @@ export class Outbox {
       const node = nodeOf(message.to);
       if (blocked.has(node) || !this.ready(node)) {
         blocked.add(node);
+        this.bridge.settle(message.id, { state: "queued", to: message.to, error: message.lastError ?? `${node} is not reachable right now` });
         continue;
       }
       try {
@@ -78,16 +89,20 @@ export class Outbox {
         const sent = { ...message, to: delivery.to };
         this.bridge.store.markSent(message.id, delivery.state);
         this.backoff.delete(node);
+        if (this.bridge.settle(message.id, { state: delivery.state, to: delivery.to, online: delivery.online })) continue;
         if (delivery.state === "held_by_receiver") this.bridge.emit("undelivered", { message: sent, problem: "held" });
         else if (!delivery.online) this.bridge.emit("offline", sent);
       } catch (error) {
         if (error instanceof PermanentFailure) {
           this.bridge.store.markFailed(message.id, error.message);
-          this.bridge.emit("undelivered", { message, problem: "failed", error: error.message });
+          if (!this.bridge.settle(message.id, { state: "failed", to: message.to, error: error.message })) {
+            this.bridge.emit("undelivered", { message, problem: "failed", error: error.message });
+          }
           continue;
         }
         this.bridge.store.recordError(message.id, String(error));
-        if (message.lastError === null) this.bridge.emit("undelivered", { message, problem: "retrying", error: String(error) });
+        const told = this.bridge.settle(message.id, { state: "queued", to: message.to, error: String(error) });
+        if (message.lastError === null && !told) this.bridge.emit("undelivered", { message, problem: "retrying", error: String(error) });
         this.fail(node);
         blocked.add(node);
       }

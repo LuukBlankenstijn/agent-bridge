@@ -55,9 +55,7 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
   if (req.method === "GET" && pathname === "/hello") {
     const fingerprint = (req.socket as TLSSocket).getPeerCertificate()?.fingerprint256;
     const caller = fingerprint === undefined ? undefined : bridge.store.peerByFingerprint(fingerprint);
-    const level = caller === undefined ? "unknown" : bridge.store.level(caller.fingerprint);
-    const seesAgents = caller !== undefined && caller.verified && (level === "known" || level === "trusted");
-    const agents = seesAgents ? bridge.sessions.running().map((s) => ({ id: s.id, name: s.name })) : [];
+    const agents = bridge.agentsSeenBy(caller).map((s) => ({ id: s.id, name: s.name }));
     send(res, 200, { node: bridge.identity.node, protocol: PROTOCOL, agents });
     return;
   }

@@ -17,7 +17,7 @@ const CONCURRENCY = 128;
 const MAX_HOSTS = 4096;
 const AUTO_MIN_PREFIX = 22;
 
-const hello = z.object({
+export const helloAnswer = z.object({
   node: z.string(),
   protocol: z.number().default(1),
   agents: z.array(z.object({ id: z.string(), name: z.string() })).catch([]),
@@ -102,7 +102,7 @@ async function identify(host: string, port: number, identity: Identity): Promise
     const endpoint = await fetchCert(`https://${host}:${port}`);
     const response = await peerRequest(endpoint, identity, "GET", "/hello");
     if (response.status !== 200) return undefined;
-    const { node, protocol, agents } = hello.parse(JSON.parse(response.body));
+    const { node, protocol, agents } = helloAnswer.parse(JSON.parse(response.body));
     return { node, address: `${host}:${port}`, agents, ...(protocol < PROTOCOL ? { outdated: true as const } : {}) };
   } catch {
     return undefined;

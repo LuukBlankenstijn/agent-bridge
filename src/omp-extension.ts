@@ -8,17 +8,11 @@ import {
   widgetMode,
   type WidgetMode,
 } from "../claude-plugin/hooks/board-view.ts";
-import { dataDir, ensureSetup, loadConfig, uiSettings, type Config } from "./config.js";
-import { boardCommand, completeCommand, linkSession, pushEvent, readBoard, renderEvent, sendCommand } from "./events.js";
+import { dataDir, ensureSetup, folderName, loadConfig, uiSettings, type Config } from "./config.js";
+import { boardCommand, completeCommand, linkSession, readBoard, readEvents, renderEvent, sendCommand, type Claim } from "./events.js";
 import { ensureDaemon } from "./launch.js";
 import { boardKey, boardPage, framePage, itemKey, type PageTheme } from "./omp-board.js";
 import { USAGE } from "./usage.js";
-
-interface McpNotification {
-  server: string;
-  method: string;
-  params: unknown;
-}
 
 interface Theme {
   fg(color: string, text: string): string;
@@ -64,7 +58,6 @@ interface CustomMessage {
 }
 
 interface OmpExtensionApi {
-  on(event: "mcp_notification", handler: (event: McpNotification) => void): void;
   on(event: "session_start" | "session_switch", handler: (event: unknown, ctx: SessionContext) => Promise<void>): void;
   on(event: "session_shutdown", handler: () => void): void;
   sendMessage(
@@ -117,9 +110,9 @@ export default function agentBridge(pi: OmpExtensionApi): void {
   let board: BoardResponse | undefined;
   let session: string | undefined;
   let loop: AbortController | undefined;
-  let sub = false;
+  let events: AbortController | undefined;
   let repaintBoard: (() => void) | undefined;
-  const early: string[] = [];
+  const claim: Claim = { folder: folderName() };
   const deliver = (content: string) =>
     pi.sendMessage({ customType: EVENT_TYPE, content, display: true }, { deliverAs: "aside" });
 
@@ -155,34 +148,43 @@ export default function agentBridge(pi: OmpExtensionApi): void {
     }
   };
 
-  const start = async (_event: unknown, ctx: SessionContext) => {
-    if (ctx.agent.kind !== "main") {
-      sub = true;
-      early.length = 0;
-      return;
+  const listen = async (signal: AbortSignal) => {
+    while (!signal.aborted) {
+      try {
+        const config = await daemon();
+        for await (const event of readEvents(config, client, claim, signal)) {
+          if (event.meta.kind === "hello" || event.meta.kind === "identity") claim.resume = event.meta.id;
+          if (event.meta.kind !== "hello") deliver(renderEvent(event));
+          else if (session !== undefined) await linkSession(config, client, session).catch(() => {});
+        }
+      } catch {
+        if (signal.aborted) return;
+      }
+      await sleep(RETRY_MS);
     }
+  };
+
+  const start = async (_event: unknown, ctx: SessionContext) => {
+    if (ctx.agent.kind !== "main") return;
     main = ctx;
-    for (const content of early.splice(0)) deliver(content);
     const id = ctx.sessionManager.getSessionId();
     session = id;
     loop?.abort();
     loop = new AbortController();
     void follow(id, loop.signal);
+    if (events === undefined || events.signal.aborted) {
+      events = new AbortController();
+      void listen(events.signal);
+    }
     await daemon()
       .then((config) => linkSession(config, client, id))
       .catch(() => {});
   };
   pi.on("session_start", start);
   pi.on("session_switch", start);
-  pi.on("session_shutdown", () => loop?.abort());
-
-  pi.on("mcp_notification", (event) => {
-    if (event.method !== "notifications/claude/channel") return;
-    const parsed = pushEvent.safeParse(event.params);
-    if (!parsed.success || parsed.data.meta.bridge !== "agent-bridge") return;
-    if (sub) return;
-    if (main === undefined) early.push(renderEvent(parsed.data));
-    else deliver(renderEvent(parsed.data));
+  pi.on("session_shutdown", () => {
+    loop?.abort();
+    events?.abort();
   });
 
   pi.registerMessageRenderer(EVENT_TYPE, (message, { expanded }, theme) => {
