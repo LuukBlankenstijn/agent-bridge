@@ -28,6 +28,7 @@ import type { BoardResponse } from "../claude-plugin/hooks/board-view.ts";
 import { isOlder } from "../src/launch.js";
 import { boardKey, type BoardKey } from "../src/omp-board.js";
 import agentBridge from "../src/omp-extension.js";
+import opencodePlugin from "../src/opencode-plugin.js";
 import { Store } from "../src/store.js";
 import { X509Certificate } from "node:crypto";
 import { peerRequest } from "../src/tls.js";
@@ -297,6 +298,66 @@ describe("agents on one machine", () => {
     assert.equal(shown.filter((text) => text.includes("between two servers")).length, 1);
     secondServer.close();
     handlers.get("session_shutdown")!();
+    process.env.AGENT_BRIDGE_HOME = home;
+  });
+
+  test("the opencode plugin keeps one bridge identity per session and delivers mail to its own session", async () => {
+    const home = process.env.AGENT_BRIDGE_HOME;
+    process.env.AGENT_BRIDGE_HOME = alice.dir;
+    const directory = join(alice.dir, "repo");
+    const inbox: { type: string; location?: { directory?: string }; data?: { sessionID?: string } }[] = [];
+    const prompts: { sessionID: string; text: string }[] = [];
+    let notify: (() => void) | undefined;
+    const dispose = opencodePlugin.setup({
+      location: { directory },
+      options: {},
+      event: {
+        subscribe: () =>
+          (async function* () {
+            while (true) {
+              const next = inbox.shift();
+              if (next !== undefined) {
+                yield next;
+                continue;
+              }
+              await new Promise<void>((resolve) => (notify = resolve));
+            }
+          })(),
+      },
+      session: {
+        prompt: async (input: { sessionID: string; text: string }) => {
+          prompts.push(input);
+        },
+        synthetic: async () => {},
+        instructions: { entry: { put: async () => {} } },
+      },
+      command: { transform: async () => {} },
+    } as unknown as Parameters<typeof opencodePlugin.setup>[0]);
+    closers.push(async () => dispose());
+    const push = (sessionID: string) => {
+      inbox.push({ type: "session.inbox.enqueued", location: { directory }, data: { sessionID } });
+      notify?.();
+    };
+    push("opencode-session-a");
+    push("opencode-session-b");
+
+    const stored = (session: string) => alice.daemon.bridge.store.sessionByClient(session);
+    const [agentA, agentB] = await eventually(() => {
+      const a = stored("opencode-session-a");
+      const b = stored("opencode-session-b");
+      return a !== undefined && b !== undefined && a.id !== b.id ? [a, b] : undefined;
+    }, "one distinct bridge agent per opencode session");
+
+    const sentA = await call(writer, "send", { to: `alice/${agentA.id}`, subject: "", body: "for session A" });
+    const sentB = await call(writer, "send", { to: `alice/${agentB.id}`, subject: "", body: "for session B" });
+
+    const got = (session: string, text: string) =>
+      eventually(() => prompts.find((p) => p.sessionID === session && p.text.includes(text)), `${text} in ${session}`);
+    await got("opencode-session-a", "for session A");
+    await got("opencode-session-b", "for session B");
+    assert.equal(prompts.some((p) => p.sessionID === "opencode-session-a" && p.text.includes("for session B")), false);
+    assert.equal(prompts.some((p) => p.text.includes("You are now")), false, "no identity merge across sessions");
+    assert.deepEqual([sentA.to, sentB.to], [`alice/${agentA.id}`, `alice/${agentB.id}`]);
     process.env.AGENT_BRIDGE_HOME = home;
   });
 

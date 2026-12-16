@@ -34,55 +34,74 @@ interface OpencodeContext {
 
 const RETRY_MS = 2_000;
 
+interface Stream {
+  claim: Claim;
+  abort: AbortController;
+  ready: Promise<void>;
+}
+
 export default {
   id: "agent-bridge",
   setup(ctx: OpencodeContext) {
     const directory = ctx.location.directory;
-    const claim: Claim = {
-      folder: folderName(directory),
-      ...(typeof ctx.options.agent === "string" ? { name: ctx.options.agent } : {}),
-    };
-    const client = String(process.pid);
+    const folder = folderName(directory);
+    const name = typeof ctx.options.agent === "string" ? ctx.options.agent : undefined;
+    // The OpenCode server hosts many sessions in one process. Each session gets
+    // its own bridge client and event stream, so identities never merge and a
+    // message is delivered to the session it belongs to.
+    const base = String(process.pid);
     const dir = dataDir();
     const controller = new AbortController();
-    const waiting: PushEvent[] = [];
-    let sessionID: string | undefined;
+    const streams = new Map<string, Stream>();
 
-    const deliver = async (event: PushEvent) => {
-      if (sessionID === undefined) waiting.push(event);
-      else await ctx.session.prompt({ sessionID, text: renderEvent(event) });
+    const clientOf = (sessionID: string) => `${base}:${sessionID}`;
+
+    const start = (sessionID: string): Stream => {
+      const existing = streams.get(sessionID);
+      if (existing !== undefined) return existing;
+      let ready!: () => void;
+      const stream: Stream = {
+        claim: { folder, ...(name === undefined ? {} : { name }) },
+        abort: new AbortController(),
+        ready: new Promise<void>((resolve) => (ready = resolve)),
+      };
+      streams.set(sessionID, stream);
+      const client = clientOf(sessionID);
+      void (async () => {
+        let linked = false;
+        while (!stream.abort.signal.aborted) {
+          try {
+            const config = await ensureSetup(dir);
+            for await (const event of readEvents(config, client, stream.claim, stream.abort.signal)) {
+              if (event.meta.kind === "hello" || event.meta.kind === "identity") stream.claim.resume = event.meta.id;
+              if (event.meta.kind === "hello") {
+                if (!linked) {
+                  linked = true;
+                  await linkSession(config, client, sessionID).catch(() => {});
+                  ready();
+                }
+              } else {
+                await ctx.session.prompt({ sessionID, text: renderEvent(event) });
+              }
+            }
+          } catch (error) {
+            if (stream.abort.signal.aborted) return;
+            if (connectionRefused(error)) await ensureDaemon(await ensureSetup(dir), dir).catch(() => {});
+          }
+          await sleep(RETRY_MS);
+        }
+      })();
+      return stream;
     };
 
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: ["session.inbox.enqueued"], signal: controller.signal })) {
         if (event.location?.directory !== directory || !event.data?.sessionID) continue;
         const id = event.data.sessionID;
-        if (sessionID !== id) {
-          const first = sessionID === undefined;
-          sessionID = id;
-          await ctx.session.instructions.entry.put({ sessionID: id, key: "agent-bridge", value: TRUST_GUIDE }).catch(() => {});
-          await ensureSetup(dir)
-            .then((config) => linkSession(config, client, id, !first))
-            .catch(() => {});
-        }
-        for (const pending of waiting.splice(0)) await deliver(pending);
+        start(id);
+        await ctx.session.instructions.entry.put({ sessionID: id, key: "agent-bridge", value: TRUST_GUIDE }).catch(() => {});
       }
     })().catch(() => {});
-
-    void (async () => {
-      while (!controller.signal.aborted) {
-        try {
-          const config = await ensureSetup(dir);
-          for await (const event of readEvents(config, client, claim, controller.signal)) {
-            if (event.meta.kind === "hello" || event.meta.kind === "identity") claim.resume = event.meta.id;
-            if (event.meta.kind !== "hello") await deliver(event);
-          }
-        } catch (error) {
-          if (connectionRefused(error)) await ensureDaemon(await ensureSetup(dir), dir).catch(() => {});
-          await sleep(RETRY_MS);
-        }
-      }
-    })();
 
     void ctx.command.transform((editor) => {
       editor.add({
@@ -91,7 +110,9 @@ export default {
         async execute({ sessionID: commandSession, prompt }) {
           const config = await ensureSetup(dir);
           await ensureDaemon(config, dir).catch(() => {});
-          const text = await sendCommand(config, client, prompt.text ?? "").catch(
+          const stream = start(commandSession);
+          await Promise.race([stream.ready, sleep(5_000)]);
+          const text = await sendCommand(config, clientOf(commandSession), prompt.text ?? "").catch(
             (error: unknown) => `agent-bridge failed: ${error}`,
           );
           await ctx.session.synthetic({ sessionID: commandSession, text });
@@ -99,6 +120,9 @@ export default {
       });
     });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      for (const stream of streams.values()) stream.abort.abort();
+    };
   },
 };
